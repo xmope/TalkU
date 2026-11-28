@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from "vue";
+import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import AppBar from "./AppBar.vue";
 import CustomSliderButton from "./CustomSliderButton.vue";
 import SocialLink from "./SocialLink.vue";
-import ActiveUsers from "./ActiveUsers.vue";
-import GradientBackgroundWithImage from "./GradientBackgroundWithImage.vue";
+// import ActiveUsers from "./ActiveUsers.vue";
 import ConnectionTimer from "./ConnectionTimer.vue";
 import ErrorBox from "./ErrorBox.vue";
 import { useMessageBox } from "./stores/messageBox";
@@ -14,6 +13,14 @@ import { useAudioCues } from "./stores/audioCues";
 import type { Status } from "./types";
 
 const status = ref<Status>("disconnected");
+
+// Temporary solid-color background while the WebGL gradient is disabled.
+const backgroundColors: Record<Status, string> = {
+    disconnected: "#280000",
+    connecting: "#1d1a03",
+    connected: "#082b09",
+};
+const backgroundColor = computed(() => backgroundColors[status.value]);
 const sliderRef = ref<InstanceType<typeof CustomSliderButton> | null>(null);
 const { enabled: audioCues, load: loadAudioCues } = useAudioCues();
 const {
@@ -68,7 +75,13 @@ async function syncTray(connected: boolean) {
     }
 }
 
-watch(status, (next) => syncTray(next === "connected"));
+// Mirror the state into Rust so a window recreated from the tray restores it.
+watch(status, (next) => {
+    syncTray(next === "connected");
+    invoke("set_ui_status", { status: next }).catch((e) =>
+        console.error("failed to store UI status", e),
+    );
+});
 
 let unlistenConnect: (() => void) | null = null;
 let unlistenDisconnect: (() => void) | null = null;
@@ -78,6 +91,13 @@ const suppressContextMenu = (e: MouseEvent) => e.preventDefault();
 onMounted(async () => {
     window.addEventListener("contextmenu", suppressContextMenu);
     loadAudioCues();
+    try {
+        // The window may have been recreated by the tray: restore the status
+        // the previous window last reported instead of assuming disconnected.
+        status.value = await invoke<Status>("get_ui_status");
+    } catch (e) {
+        console.error("failed to restore UI status", e);
+    }
     syncTray(status.value === "connected");
     unlistenConnect = await listen("game-connect", () => {
         sliderRef.value?.autoAction("connect");
@@ -96,8 +116,11 @@ onUnmounted(() => {
 
 <template>
     <main>
-        <div class="app-main" data-tauri-drag-region="deep">
-            <GradientBackgroundWithImage :status="status" />
+        <div
+            class="app-main"
+            data-tauri-drag-region="deep"
+            :style="{ backgroundColor }"
+        >
             <AppBar />
             <CustomSliderButton
                 ref="sliderRef"
@@ -105,7 +128,7 @@ onUnmounted(() => {
                 @error="onSliderError"
             />
             <ConnectionTimer :status="status" />
-            <ActiveUsers :status="status" />
+            <!-- <ActiveUsers :status="status" /> -->
             <ErrorBox
                 :open="boxMessage !== null"
                 :title="boxTitle"
@@ -138,7 +161,6 @@ body {
     margin: 0;
     overflow: hidden;
     height: 100%;
-    background: transparent;
     user-select: none;
     -webkit-user-select: none;
 }
@@ -164,8 +186,7 @@ body {
     overflow: hidden;
     width: 100vw;
     height: 100vh;
-    border-radius: 24px;
-    background: transparent;
+    border-radius: 12px;
 }
 
 .socials {

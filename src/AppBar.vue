@@ -20,7 +20,7 @@ const { scanning, start: startScan, dispose } = useUnreachableScan();
 // Minimize to tray when the close button is pressed
 async function handleClose() {
     info("Minimizing to tray");
-    await getCurrentWindow().hide();
+    await getCurrentWindow().close();
 }
 
 async function minimizeWindow() {
@@ -61,7 +61,9 @@ onUnmounted(() => {
         >
             <div class="flex-1">
                 <span class="app-title text-gray-300 pr-1 text-sm">TalkU</span>
-                <span v-if="version" class="text-gray-500 text-xs">V{{ version }}</span>
+                <span v-if="version" class="text-gray-500 text-xs"
+                    >V{{ version }}</span
+                >
             </div>
             <div class="flex flex-row gap-5 items-center relative">
                 <button

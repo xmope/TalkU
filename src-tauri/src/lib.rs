@@ -9,8 +9,26 @@ use settings::SharedSettings;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Emitter, Manager,
+    Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
 };
+
+/// Connection status shown by the UI. Kept in managed state so a window
+/// recreated from the tray can restore the same status on mount.
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum UiStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+impl Default for UiStatus {
+    fn default() -> Self {
+        Self::Disconnected
+    }
+}
+
+type SharedUiStatus = std::sync::Arc<std::sync::Mutex<UiStatus>>;
 
 /// Path of a file that ships next to the installed app binaries (Windows
 /// install layout). Only meaningful on Windows, where helper binaries live
@@ -407,6 +425,20 @@ async fn connect_vpn() -> Result<(), String> {
 #[tauri::command]
 async fn get_vpn_status() -> Result<String, String> {
     read_status_line().await
+}
+
+/// Status last reported by the frontend. A recreated window reads this on mount
+/// instead of assuming it is disconnected.
+#[tauri::command]
+fn get_ui_status(state: tauri::State<'_, SharedUiStatus>) -> Result<UiStatus, String> {
+    state.lock().map(|s| *s).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_ui_status(status: UiStatus, state: tauri::State<'_, SharedUiStatus>) -> Result<(), String> {
+    let mut current = state.lock().map_err(|e| e.to_string())?;
+    *current = status;
+    Ok(())
 }
 
 #[tauri::command]
@@ -833,6 +865,71 @@ async fn watch_games(app: tauri::AppHandle, settings: SharedSettings) {
     }
 }
 
+/// Show the existing main window, or rebuild it after it was destroyed on
+/// close. Closing (rather than hiding) lets the WebView process exit, so the
+/// tray must be able to bring up a completely new window.
+fn open_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+
+    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("TalkU")
+        .decorations(false)
+        .transparent(false)
+        .shadow(true)
+        .resizable(false)
+        .inner_size(450.0, 400.0)
+        .build();
+}
+
+/// WebKitGTK keeps a closed WebView's WebProcess in a cache for reuse, which
+/// leaves ~140 MB resident while the tray keeps the main process alive. WebKit
+/// has no public "clear process cache" API, so after destroying the window we
+/// terminate only the WebKitWebProcess children that belong to this app.
+#[cfg(target_os = "linux")]
+fn terminate_cached_web_processes() {
+    let own_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let is_our_child = status.lines().find_map(|line| {
+            line.strip_prefix("PPid:")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+        }) == Some(own_pid);
+        if !is_our_child {
+            continue;
+        }
+
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        // /proc/<pid>/comm truncates names to 15 chars.
+        if !comm.starts_with("WebKitWebProc") {
+            continue;
+        }
+
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        log::info!("terminated cached WebKitWebProcess {}", pid);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Fixes graphical errors
@@ -842,16 +939,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(audio_player)
+        .manage(std::sync::Arc::new(std::sync::Mutex::new(UiStatus::default())) as SharedUiStatus)
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(tauri_plugin_log::log::LevelFilter::Info)
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            open_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
         // Launch-at-login. Uses the OS-native mechanism per platform: the
@@ -888,7 +983,9 @@ pub fn run() {
             get_audio_cues,
             set_audio_cues,
             delete_config,
-            set_tray_icon
+            set_tray_icon,
+            get_ui_status,
+            set_ui_status
         ])
         .setup(|app| {
             // Load persisted settings (monitored games + auto-connect flag) into
@@ -928,19 +1025,11 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        open_main_window(tray.app_handle());
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
+                    "show" => open_main_window(app),
                     "exit" => {
                         // Disconnect cleanly (if connected) before exiting so the
                         // tunnel/adapter is torn down rather than left running.
@@ -953,24 +1042,51 @@ pub fn run() {
                 .build(app)?;
 
             // When launched at sign-in (registry Run entry on Windows, XDG
-            // autostart `.desktop` on Linux — both pass `--autostart`), start
-            // hidden in the tray rather than showing the window.
+            // autostart `.desktop` on Linux — both pass `--autostart`), close
+            // the initial window so no WebView process is kept resident; the
+            // tray recreates it on demand.
             if std::env::args().any(|a| a == "--autostart") {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+                    let _ = window.close();
                 }
             }
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            // Vue's onUnmounted never runs here: closing a Tauri window tears
+            // down the WebView process, it does not unmount the Vue app. Log
+            // and release native resources from the window lifecycle instead.
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    log::info!("main window destroyed; WebView resources released");
+                    #[cfg(target_os = "linux")]
+                    {
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        // Give WebKit a moment to finish dropping the WebView,
+                        // then release its cached WebProcess so the tray-only
+                        // state does not keep ~140 MB resident.
+                        tauri::async_runtime::spawn(async {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            terminate_cached_web_processes();
+                        });
+                    }
+                }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            // Closing the last window must not kill the tray app. Explicit
+            // exits (tray "Quit" -> app.exit(0)) carry a code and still exit.
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(all(test, target_os = "linux"))]
