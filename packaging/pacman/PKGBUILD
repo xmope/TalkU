@@ -1,0 +1,31 @@
+pkgname=talku
+pkgver=3.1.0
+pkgrel=2
+pkgdesc="Split-tunneling VPN that fixes in-game voice chat and lobby issues"
+arch=('x86_64')
+url="https://github.com/JustYousefSameh/TalkU"
+license=('custom')
+install=.INSTALL
+depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'openssl' 'brotli' 'zstd' 'ca-certificates' 'systemd' 'alsa-lib')
+source=("data.tar.gz" "postinst" "prerm" "postrm")
+noextract=("data.tar.gz")
+
+package() {
+    # Files are taken from Tauri's deb bundle, then adjusted for Arch layout.
+    bsdtar -xf "$srcdir/data.tar.gz" -C "$pkgdir"
+
+    # Debian uses /lib/systemd/system (a symlink to /usr/lib on Debian).
+    # Arch packages must own the real path, and must not ship a /lib entry.
+    if [ -d "$pkgdir/lib/systemd/system" ]; then
+        install -d "$pkgdir/usr/lib/systemd/system"
+        mv "$pkgdir/lib/systemd/system/"* "$pkgdir/usr/lib/systemd/system/" 2>/dev/null || true
+    fi
+    rm -rf "$pkgdir/lib"
+
+    install -Dm755 "$srcdir/postinst" "$pkgdir/usr/share/talku/postinst"
+    install -Dm755 "$srcdir/prerm" "$pkgdir/usr/share/talku/prerm"
+    install -Dm755 "$srcdir/postrm" "$pkgdir/usr/share/talku/postrm"
+
+    # pacman must not claim top-level directories owned by `filesystem`.
+    find "$pkgdir" -depth -type d -empty -delete
+}

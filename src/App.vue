@@ -5,7 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 import AppBar from "./AppBar.vue";
 import CustomSliderButton from "./CustomSliderButton.vue";
 import SocialLink from "./SocialLink.vue";
-// import ActiveUsers from "./ActiveUsers.vue";
+import ActiveUsers from "./ActiveUsers.vue";
+import GradientBackgroundWithImage from "./GradientBackgroundWithImage.vue";
 import ConnectionTimer from "./ConnectionTimer.vue";
 import ErrorBox from "./ErrorBox.vue";
 import { useMessageBox } from "./stores/messageBox";
@@ -14,7 +15,8 @@ import type { Status } from "./types";
 
 const status = ref<Status>("disconnected");
 
-// Temporary solid-color background while the WebGL gradient is disabled.
+// Opaque fallback behind the WebGL canvas, so a failed WebGL context never
+// exposes a transparent window frame.
 const backgroundColors: Record<Status, string> = {
     disconnected: "#280000",
     connecting: "#1d1a03",
@@ -121,6 +123,7 @@ onUnmounted(() => {
             data-tauri-drag-region="deep"
             :style="{ backgroundColor }"
         >
+            <GradientBackgroundWithImage :status="status" />
             <AppBar />
             <CustomSliderButton
                 ref="sliderRef"
@@ -128,7 +131,7 @@ onUnmounted(() => {
                 @error="onSliderError"
             />
             <ConnectionTimer :status="status" />
-            <!-- <ActiveUsers :status="status" /> -->
+            <ActiveUsers :status="status" />
             <ErrorBox
                 :open="boxMessage !== null"
                 :title="boxTitle"

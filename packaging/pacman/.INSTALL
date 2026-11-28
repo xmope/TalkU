@@ -1,0 +1,25 @@
+post_install() {
+    /usr/share/talku/postinst
+}
+
+post_upgrade() {
+    /usr/share/talku/postinst
+}
+
+pre_remove() {
+    /usr/share/talku/prerm remove
+}
+
+post_remove() {
+    # pacman runs this after package files are removed, so the packaged
+    # postrm script is already gone. Keep the final cleanup inline.
+    if [ -d /var/lib/talku ]; then
+        rm -rf -- /var/lib/talku
+    fi
+    if [ -d /opt/talku ]; then
+        rm -rf -- /opt/talku
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+}

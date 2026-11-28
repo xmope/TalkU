@@ -903,7 +903,7 @@ fn open_main_window(app: &tauri::AppHandle) {
     let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("TalkU")
         .decorations(false)
-        .transparent(false)
+        .transparent(true)
         .shadow(true)
         .resizable(false)
         .inner_size(450.0, 400.0)

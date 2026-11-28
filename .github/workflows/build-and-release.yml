@@ -1,6 +1,6 @@
 name: Build and Release
 
-# Builds Linux (.deb, .rpm) and Windows (.exe NSIS installer) packages.
+# Builds Linux (.deb, .rpm, .pkg.tar.zst) and Windows (.exe NSIS installer) packages.
 # - On branch push / manual workflow_dispatch: uploads packages as workflow artifacts for testing.
 # - On a published GitHub Release: validates tag == tauri.conf.json version and attaches all assets.
 on:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   linux:
-    name: Linux (deb + rpm)
+    name: Linux (deb + rpm + pacman)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +48,23 @@ jobs:
       - name: Build deb and rpm
         run: bun run tauri build --bundles deb,rpm
 
+      - name: Repackage the deb as an Arch pacman package
+        # ubuntu runners do not have makepkg, so run the packaging script in an
+        # Arch container. The script derives names from PKGBUILD and strips
+        # directory entries that conflict with Arch's filesystem package.
+        run: |
+          docker run --rm \
+            -v "$PWD":/work \
+            -w /work \
+            archlinux:base-devel \
+            bash -lc '
+              set -euo pipefail
+              pacman -Sy --noconfirm --needed shadow libarchive zstd tar >/dev/null
+              useradd -m -u 1000 builder
+              chown -R builder:builder /work/target/release/bundle
+              su - builder -c "cd /work && ./packaging/pacman/build-pacman.sh /work/target/release/bundle"
+            '
+
       - name: Check the tag matches the packaged version
         if: github.event_name == 'release'
         run: |
@@ -66,6 +83,7 @@ jobs:
           files: |
             target/release/bundle/deb/TalkU_*_amd64.deb
             target/release/bundle/rpm/TalkU-*.x86_64.rpm
+            target/release/bundle/pacman/talku-*.pkg.tar.zst
 
       - name: Upload Linux packages as workflow artifacts
         if: github.event_name != 'release'
@@ -76,6 +94,7 @@ jobs:
           path: |
             target/release/bundle/deb/TalkU_*_amd64.deb
             target/release/bundle/rpm/TalkU-*.x86_64.rpm
+            target/release/bundle/pacman/talku-*.pkg.tar.zst
 
   windows:
     name: Windows (NSIS installer)
