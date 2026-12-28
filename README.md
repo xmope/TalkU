@@ -18,9 +18,16 @@ TalkU is designed to bypass VOIP restrictions without ruining your in-game ping.
 *(Note: v3.0 is a complete rewrite from JavaFX to Tauri, delivering massive performance and UI improvements!)*
 
 ## Download & Installation
-1. Download the latest version [here](https://github.com/JustYousefSameh/TalkU/releases/latest/download/TalkU.exe).
+1. Download the latest version [here](https://github.com/xmope/TalkU/releases/latest).
 2. Extract the file and run the installer.
 3. Connect and just enjoy your game!
+
+### Updating
+On **Windows**, TalkU checks for a new version when it starts. When one is out, click **Update** and TalkU downloads and runs the new installer for you. You can also open the latest release anytime from **Settings → Latest release**.
+
+On **Linux**, updates are managed through your package manager (or the AUR once published).
+
+> **For maintainers:** the Windows updater expects each release to be tagged like `v3.1.0` and to include `TalkU_<version>_x64-setup.exe` (matching CI) or `TalkU.exe` (legacy fallback).
 
 ## Linux
 TalkU on Linux is two pieces that have to be installed together:

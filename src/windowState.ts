@@ -6,6 +6,8 @@ export interface InitialWindowState {
     connectedSinceMs: number | null;
     connectedUsers: number | null;
     appVersion: string | null;
+    availableUpdate: string | null;
+    updateDismissed: boolean;
 }
 
 declare global {
@@ -29,4 +31,7 @@ export const initialWindowState: Readonly<InitialWindowState> = {
     connectedUsers:
         typeof raw?.connectedUsers === "number" ? raw.connectedUsers : null,
     appVersion: typeof raw?.appVersion === "string" ? raw.appVersion : null,
+    availableUpdate:
+        typeof raw?.availableUpdate === "string" ? raw.availableUpdate : null,
+    updateDismissed: raw?.updateDismissed === true,
 };

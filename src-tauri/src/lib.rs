@@ -1,5 +1,6 @@
 mod audio;
 mod settings;
+mod update;
 mod window_pos;
 
 use audio::{play_audio, stop_audio, AudioPlayer};
@@ -60,6 +61,8 @@ struct WindowBootstrap {
     connected_since_ms: Option<u64>,
     connected_users: Option<i32>,
     app_version: String,
+    available_update: Option<String>,
+    update_dismissed: bool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -1054,12 +1057,20 @@ fn open_main_window(app: &tauri::AppHandle) {
         .ok()
         .map(|s| *s)
         .unwrap_or_default();
+    let update_snapshot = app
+        .state::<update::SharedUpdateState>()
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
     let bootstrap = WindowBootstrap {
         restored: true,
         status: snapshot.status,
         connected_since_ms: snapshot.connected_since_ms,
         connected_users: snapshot.connected_users,
         app_version: app.package_info().version.to_string(),
+        available_update: update_snapshot.available_version,
+        update_dismissed: update_snapshot.dismissed,
     };
 
     let mut builder =
@@ -1160,6 +1171,10 @@ pub fn run() {
     tauri::Builder::default()
         .manage(audio_player)
         .manage(std::sync::Arc::new(std::sync::Mutex::new(UiState::default())) as SharedUiState)
+        .manage(
+            std::sync::Arc::new(std::sync::Mutex::new(update::UpdateState::default()))
+                as update::SharedUpdateState,
+        )
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(tauri_plugin_log::log::LevelFilter::Info)
@@ -1205,7 +1220,10 @@ pub fn run() {
             delete_config,
             set_tray_icon,
             get_ui_status,
-            set_ui_status
+            set_ui_status,
+            update::check_for_update,
+            update::install_update,
+            update::dismiss_update_prompt
         ])
         .setup(|app| {
             // Load persisted settings (monitored games + auto-connect flag) into
@@ -1407,6 +1425,8 @@ mod tests {
             connected_since_ms: Some(1_700_000_000_000),
             connected_users: Some(42),
             app_version: "3.1.0".to_string(),
+            available_update: Some("3.2".to_string()),
+            update_dismissed: true,
         };
         let value: serde_json::Value = serde_json::to_value(&bootstrap).unwrap();
         assert_eq!(
@@ -1416,7 +1436,9 @@ mod tests {
                 "status": "connected",
                 "connectedSinceMs": 1_700_000_000_000u64,
                 "connectedUsers": 42,
-                "appVersion": "3.1.0"
+                "appVersion": "3.1.0",
+                "availableUpdate": "3.2",
+                "updateDismissed": true
             })
         );
     }
