@@ -15,7 +15,7 @@
         "title": "TalkU",
         "decorations": false,
         "transparent": true,
-        "shadow": true,
+        "shadow": false,
         "resizable": false,
         "width": 450,
         "height": 400,

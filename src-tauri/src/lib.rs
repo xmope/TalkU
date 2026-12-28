@@ -1,5 +1,6 @@
 mod audio;
 mod settings;
+mod window_pos;
 
 use audio::{play_audio, stop_audio, AudioPlayer};
 
@@ -27,12 +28,12 @@ impl Default for UiStatus {
     }
 }
 
-#[derive(Clone, Copy, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Default)]
 struct UiState {
     status: UiStatus,
     connected_since_ms: Option<u64>,
     connected_users: Option<i32>,
+    window_position: Option<window_pos::SavedPosition>,
     tray_icon_connected: Option<bool>,
 }
 
@@ -993,6 +994,49 @@ const WINDOW_HEIGHT: f64 = 400.0;
 // bounds while still preventing resizing.
 const WINDOW_RESIZABLE: bool = cfg!(target_os = "linux");
 
+/// Remove Windows 11's native DWM 1px glossy border and 8px corner rounding
+/// on an undecorated transparent window so only the app's own CSS rounded
+/// surface is visible.
+#[cfg(windows)]
+fn configure_windows_borderless(window: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as *mut c_void;
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&DWMWCP_DONOTROUND as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_BORDER_COLOR,
+            (&DWMWA_COLOR_NONE as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// Show the existing main window, or rebuild it after it was destroyed on
 /// close. Closing (rather than hiding) lets the WebView process exit, so the
 /// tray must be able to bring up a completely new window.
@@ -1023,11 +1067,20 @@ fn open_main_window(app: &tauri::AppHandle) {
             .title("TalkU")
             .decorations(false)
             .transparent(true)
-            .shadow(true)
+            .shadow(false)
             .resizable(WINDOW_RESIZABLE)
             .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
             .min_inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
             .max_inner_size(WINDOW_WIDTH, WINDOW_HEIGHT);
+
+    if let Some(window_pos::SavedPosition::Physical {
+        logical_x,
+        logical_y,
+        ..
+    }) = snapshot.window_position
+    {
+        builder = builder.position(logical_x, logical_y);
+    }
 
     if let Ok(payload) = serde_json::to_string(&bootstrap) {
         builder = builder.initialization_script(format!(
@@ -1035,7 +1088,22 @@ fn open_main_window(app: &tauri::AppHandle) {
         ));
     }
 
-    let _ = builder.build();
+    if let Ok(window) = builder.build() {
+        #[cfg(windows)]
+        configure_windows_borderless(&window);
+
+        match snapshot.window_position {
+            Some(window_pos::SavedPosition::Physical { x, y, .. }) => {
+                let _ = window.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(x, y),
+                ));
+            }
+            Some(window_pos::SavedPosition::Logical(x, y)) => {
+                window_pos::restore_wayland_position((x, y));
+            }
+            None => {}
+        }
+    }
 }
 
 /// WebKitGTK keeps a closed WebView's WebProcess in a cache for reuse, which
@@ -1208,16 +1276,39 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.close();
                 }
+            } else {
+                #[cfg(windows)]
+                if let Some(window) = app.get_webview_window("main") {
+                    configure_windows_borderless(&window);
+                }
             }
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Vue's onUnmounted never runs here: closing a Tauri window tears
-            // down the WebView process, it does not unmount the Vue app. Log
-            // and release native resources from the window lifecycle instead.
-            if let tauri::WindowEvent::Destroyed = event {
-                if window.label() == "main" {
+            if window.label() != "main" {
+                return;
+            }
+
+            match event {
+                tauri::WindowEvent::Moved(pos) => {
+                    if let Some(logical) = window_pos::position_from_moved(window, pos) {
+                        if let Ok(mut state) = window.app_handle().state::<SharedUiState>().lock() {
+                            state.window_position = Some(logical);
+                        }
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    if let Some(logical) = window_pos::capture_position(window) {
+                        if let Ok(mut state) = window.app_handle().state::<SharedUiState>().lock() {
+                            state.window_position = Some(logical);
+                        }
+                    }
+                }
+                // Vue's onUnmounted never runs here: closing a Tauri window tears
+                // down the WebView process, it does not unmount the Vue app. Log
+                // and release native resources from the window lifecycle instead.
+                tauri::WindowEvent::Destroyed => {
                     log::info!("main window destroyed; WebView resources released");
                     #[cfg(target_os = "linux")]
                     {
@@ -1237,6 +1328,7 @@ pub fn run() {
                         });
                     }
                 }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
