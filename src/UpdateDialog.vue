@@ -77,11 +77,18 @@ function onOverlayClick() {
                         </div>
                         <div class="stats">
                             <span>
-                                {{ megabytes(progress.received) }} /
-                                {{ progress.total ? megabytes(progress.total) : "…" }} MB
+                                <template v-if="progress.total > 0">
+                                    {{ megabytes(progress.received) }} /
+                                    {{ megabytes(progress.total) }} MB
+                                </template>
+                                <template v-else>
+                                    {{ megabytes(progress.received) }} MB
+                                </template>
                             </span>
                             <span>{{ megabytes(speed) }} MB/s</span>
-                            <span class="version">{{ percent }}%</span>
+                            <span class="version">{{
+                                progress.total > 0 ? `${percent}%` : "…"
+                            }}</span>
                         </div>
                         <p class="popup-note">
                             The installer opens as soon as the download finishes.
@@ -114,7 +121,7 @@ function onOverlayClick() {
     align-items: center;
     justify-content: center;
     background: rgba(0, 0, 0, 0.55);
-    border-radius: 16px;
+    border-radius: 12px;
     z-index: 2000;
 }
 

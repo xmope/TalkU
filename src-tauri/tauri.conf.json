@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TalkU",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "identifier": "com.p0wer.talku",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -18,7 +18,11 @@
         "shadow": false,
         "resizable": false,
         "width": 450,
-        "height": 400
+        "height": 400,
+        "minWidth": 450,
+        "minHeight": 400,
+        "maxWidth": 450,
+        "maxHeight": 400
       }
     ],
     "security": {
@@ -32,12 +36,35 @@
         "installerIcon": "icons/icon.ico"
       }
     },
+    "linux": {
+      "deb": {
+        "files": {
+          "/opt/talku/talku-cli": "binaries/talku-cli-x86_64-unknown-linux-gnu",
+          "/lib/systemd/system/talku-cli.service": "../linux/talku-cli.service",
+          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf",
+          "/usr/share/polkit-1/actions/com.p0wer.talku.policy": "../linux/com.p0wer.talku.policy"
+        },
+        "postInstallScript": "../linux/postinst.sh",
+        "preRemoveScript": "../linux/prerm.sh",
+        "postRemoveScript": "../linux/postrm.sh"
+      },
+      "rpm": {
+        "files": {
+          "/opt/talku/talku-cli": "binaries/talku-cli-x86_64-unknown-linux-gnu",
+          "/usr/lib/systemd/system/talku-cli.service": "../linux/talku-cli.service",
+          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf",
+          "/usr/share/polkit-1/actions/com.p0wer.talku.policy": "../linux/com.p0wer.talku.policy"
+        },
+        "postInstallScript": "../linux/postinst.sh",
+        "preRemoveScript": "../linux/prerm.sh",
+        "postRemoveScript": "../linux/postrm.sh"
+      }
+    },
     "resources": {
-      "assets/wireguard-amd64.dll": "resources-windows/binaries/wireguard-amd64.dll"
+      "resources/*": "resources/"
     },
     "active": true,
-    "targets": "all",
-    "externalBin": ["binaries/talku-cli", "binaries/wstunnel"],
+    "targets": ["deb", "rpm", "nsis", "appimage"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

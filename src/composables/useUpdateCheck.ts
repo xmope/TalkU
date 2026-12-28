@@ -1,10 +1,11 @@
 import { ref, onMounted } from "vue";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { useMessageBox } from "../stores/messageBox";
+import { initialWindowState } from "../windowState";
 
 /** GitHub page of the newest published TalkU release. */
 export const LATEST_RELEASE_URL =
-    "https://github.com/JustYousefSameh/TalkU/releases/latest";
+    "https://github.com/xmope/TalkU/releases/latest";
 
 /** Bytes downloaded so far, sent by Rust after every chunk. */
 export interface DownloadProgress {
@@ -16,12 +17,13 @@ export interface DownloadProgress {
 export type UpdateStep = "prompt" | "downloading" | "failed";
 
 /**
- * Looks for a newer TalkU release when the app starts and offers to install
- * it. If the user picks "Later", `newVersion` stays set so the app bar can
- * keep showing a small "new version" button.
+ * Looks for a newer TalkU release when the app starts (Windows only) and
+ * offers to install it. If the user picks "Later", `newVersion` stays set so
+ * the app bar can keep showing a small "new version" button, and the dismissal
+ * persists across tray close/reopen.
  */
 export function useUpdateCheck() {
-    const newVersion = ref<string | null>(null);
+    const newVersion = ref<string | null>(initialWindowState.availableUpdate);
     const step = ref<UpdateStep | null>(null);
     const progress = ref<DownloadProgress>({ received: 0, total: 0 });
     // Average download speed in bytes per second.
@@ -36,6 +38,7 @@ export function useUpdateCheck() {
 
     function closeDialog() {
         step.value = null;
+        invoke("dismiss_update_prompt").catch(() => {});
     }
 
     async function install() {
@@ -64,15 +67,22 @@ export function useUpdateCheck() {
     }
 
     onMounted(async () => {
-        try {
-            newVersion.value = await invoke<string | null>("check_for_update");
-        } catch (err) {
-            console.error("Failed to check for updates:", err);
-            return;
+        if (!newVersion.value) {
+            try {
+                newVersion.value = await invoke<string | null>("check_for_update");
+            } catch (err) {
+                console.error("Failed to check for updates:", err);
+                return;
+            }
         }
-        // If another popup is already open (like a connection error), don't
-        // pile on top of it. The app bar button still shows the update.
-        if (newVersion.value && useMessageBox().message.value === null) {
+        // If another popup is already open (like a connection error) or the
+        // user already dismissed the prompt earlier in this session, don't
+        // re-open it. The app bar button still shows the update.
+        if (
+            newVersion.value &&
+            !initialWindowState.updateDismissed &&
+            useMessageBox().message.value === null
+        ) {
             promptUpdate();
         }
     });

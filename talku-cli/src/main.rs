@@ -4,8 +4,13 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use interprocess::local_socket::traits::tokio::Listener as _;
+
+#[cfg(unix)]
+mod auth;
+mod config;
+mod embedded_tunnel;
+use embedded_tunnel::Tunnel;
 
 use defguard_wireguard_rs::{
     key::Key, net::IpAddrMask, peer::Peer, InterfaceConfiguration, WGApi, WireguardInterfaceApi,
@@ -54,7 +59,7 @@ struct PeerConfig {
 }
 
 fn parse_config(path: &str) -> Result<Config, String> {
-    let content = std::fs::read_to_string(path)
+    let content = config::read_regular_file(std::path::Path::new(path))
         .map_err(|e| format!("Failed to read config '{}': {e}", path))?;
 
     let mut config = Config::default();
@@ -117,9 +122,7 @@ fn parse_config(path: &str) -> Result<Config, String> {
             }
             "extra" => match key.as_str() {
                 "remoteip" => config.remote_ip = Some(value.to_string()),
-                "wstunnelremoteport" => {
-                    config.wstunnel_remote_port = Some(value.to_string())
-                }
+                "wstunnelremoteport" => config.wstunnel_remote_port = Some(value.to_string()),
                 _ => {}
             },
             _ => {}
@@ -143,15 +146,32 @@ fn comma_split(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Default path to the cached WireGuard config file. Windows keeps it next to
+/// the installed binaries (next to `talku-cli.exe`). On Unix it is shared state:
+/// the root daemon reads it, the non-root app writes it. `TALKU_CONFIG`
+/// overrides the default for development, matching the app's resolver.
+fn default_config_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("TALKU_CONFIG") {
+        return std::path::PathBuf::from(path);
+    }
+    #[cfg(unix)]
+    {
+        std::path::PathBuf::from("/var/lib/talku/talkuwg.conf")
+    }
+    #[cfg(windows)]
+    {
+        exe_dir()
+            .map(|dir| dir.join(DEFAULT_CONFIG))
+            .unwrap_or_else(|_| std::path::PathBuf::from(DEFAULT_CONFIG))
+    }
+}
+
 fn load_config() -> Result<Config, String> {
     let path = match std::env::args().nth(2) {
-        Some(p) => p,
-        None => exe_dir()?
-            .join(DEFAULT_CONFIG)
-            .to_string_lossy()
-            .into_owned(),
+        Some(p) => std::path::PathBuf::from(p),
+        None => default_config_path(),
     };
-    parse_config(&path)
+    parse_config(&path.to_string_lossy())
 }
 
 fn exe_dir() -> Result<std::path::PathBuf, String> {
@@ -163,57 +183,62 @@ fn exe_dir() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "Current exe has no parent directory".to_string())
 }
 
+/// On Windows the daemon writes `talku-cli.log` next to its executable (there is
+/// no journald). On Unix the packaged daemon runs under systemd, so log to
+/// stderr and let journald own rotation and storage.
 fn log(msg: &str) {
-    use std::io::Write;
-    let dir = match exe_dir() {
-        Ok(d) => d,
-        Err(_) => return,
-    };
-    let path = dir.join("talku-cli.log");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let line = format!("[{now}] {msg}\n");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    #[cfg(windows)]
     {
-        let _ = f.write_all(line.as_bytes());
+        use std::io::Write;
+        let dir = match exe_dir() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let path = dir.join("talku-cli.log");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("[{now}] {msg}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{msg}");
     }
 }
 
-/// Kill any orphaned `wstunnel.exe` left behind by a previous daemon that
-/// exited without running `down` (otherwise port 51820 stays bound and a fresh
-/// tunnel cannot start). Also reaps our own stale child handle if present.
-fn kill_stale_wstunnel() {
-    #[cfg(target_os = "windows")]
-    {
-        use std::process::Stdio;
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.args(["/F", "/IM", "wstunnel.exe"])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW: don't flash a console
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if cmd.status().map(|s| s.success()).unwrap_or(false) {
-            log("cleanup: killed stale wstunnel process");
+/// Forwards `log` records to the same sink as the daemon's own messages.
+/// wstunnel logs through `tracing`, which (with its `log` feature enabled by
+/// the library) emits `log` records when no tracing subscriber is installed, so
+/// this is how the in-process client's connection diagnostics reach journald.
+struct SinkLogger;
+
+impl log::Log for SinkLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            log(&format!("tunnel: {}", record.args()));
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        use std::process::Stdio;
-        if std::process::Command::new("pkill")
-            .args(["-f", "wstunnel"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            log("cleanup: killed stale wstunnel process");
-        }
-    }
+
+    fn flush(&self) {}
+}
+
+static SINK_LOGGER: SinkLogger = SinkLogger;
+
+fn init_logging() {
+    let _ = log::set_logger(&SINK_LOGGER);
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 /// Remove any leftover `TalkU` WireGuard adapter from a previous session.
@@ -239,33 +264,15 @@ fn cleanup_stale_interface() {
     }
 }
 
-fn start_wstunnel(cfg: &Config) -> Result<std::process::Child, String> {
-    let remote_host = cfg.remote_ip.as_deref().unwrap_or(DEFAULT_WSTUNNEL_HOST);
-    let remote_port = cfg
-        .wstunnel_remote_port
-        .as_deref()
-        .unwrap_or(DEFAULT_WSTUNNEL_PORT);
-
-    let args = [
-        "client",
-        "-L",
-        &format!("udp://{TUNNEL_PORT}:localhost:{TUNNEL_PORT}?timeout_sec=0"),
-        &format!("wss://{remote_host}:{remote_port}"),
-    ];
-
-    let exe = exe_dir()?.join(if cfg!(target_os = "windows") {
-        "wstunnel.exe"
-    } else {
-        "wstunnel"
-    });
-    if !exe.exists() {
-        return Err(format!("wstunnel not found at {:?}", exe));
-    }
-
-    std::process::Command::new(&exe)
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("Failed to start wstunnel: {e}"))
+/// wstunnel server address from the config's `[Extra]` section, falling back to
+/// the built-in server when the config has none.
+fn tunnel_target(cfg: &Config) -> (&str, &str) {
+    (
+        cfg.remote_ip.as_deref().unwrap_or(DEFAULT_WSTUNNEL_HOST),
+        cfg.wstunnel_remote_port
+            .as_deref()
+            .unwrap_or(DEFAULT_WSTUNNEL_PORT),
+    )
 }
 
 /// Wait until something has bound the local UDP `port`, i.e. wstunnel's tunnel
@@ -286,6 +293,74 @@ fn wait_for_udp_port(port: u16, timeout: Duration) -> Result<(), String> {
     ))
 }
 
+/// Check whether `cmd` exists as a file in any directory on `PATH`.
+#[cfg(target_os = "linux")]
+fn command_in_path(cmd: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
+    })
+}
+
+/// Best-effort DNS configuration on Linux across `openresolv`, `systemd-resolved`,
+/// and plain `/etc/resolv.conf` setups. Returns `true` when DNS was applied via
+/// `resolvectl` so `down()` knows to revert it. Never aborts `up()` — TalkU is a
+/// split-tunnel VPN and still works with the host's existing DNS.
+#[cfg(target_os = "linux")]
+fn configure_linux_dns(
+    wgapi: &WGApi<defguard_wireguard_rs::Kernel>,
+    ifname: &str,
+    dns_ips: &[std::net::IpAddr],
+) -> bool {
+    if command_in_path("resolvconf") {
+        match wgapi.configure_dns(dns_ips, &[]) {
+            Ok(()) => {
+                log("up: dns configured via resolvconf");
+                return false;
+            }
+            Err(e) => {
+                log(&format!("up: resolvconf failed ({e}); trying resolvectl"));
+            }
+        }
+    }
+
+    if command_in_path("resolvectl") {
+        let output = std::process::Command::new("resolvectl")
+            .arg("dns")
+            .arg(ifname)
+            .args(dns_ips.iter().map(|ip| ip.to_string()))
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                log("up: dns configured via resolvectl");
+                return true;
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log(&format!(
+                    "up: resolvectl failed ({}); using host DNS",
+                    stderr.trim()
+                ));
+            }
+            Err(e) => {
+                log(&format!("up: resolvectl error ({e}); using host DNS"));
+            }
+        }
+    } else {
+        log(
+            "up: skipping DNS configuration (neither resolvconf nor active systemd-resolved available); using host DNS",
+        );
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn revert_linux_dns(ifname: &str) {
+    let _ = std::process::Command::new("resolvectl")
+        .args(["revert", ifname])
+        .output();
+}
+
 /// Holds all long-lived state for the daemon so it can bring the tunnel up and
 /// down on demand without exiting (which would otherwise close the leaked
 /// WireGuardNT adapter handle). Keeping the WGApi alive inside the daemon is
@@ -293,7 +368,9 @@ fn wait_for_udp_port(port: u16, timeout: Duration) -> Result<(), String> {
 /// out + `remove_interface` on `down` frees it cleanly.
 struct Daemon {
     wgapi: Option<WGApi<defguard_wireguard_rs::Kernel>>,
-    wstunnel: Option<std::process::Child>,
+    tunnel: Option<Tunnel>,
+    #[cfg(target_os = "linux")]
+    dns_via_resolvectl: bool,
     // Runs the slow WireGuardNT adapter teardown off the ctrl-handler thread
     // so `down()` (and hence UI disconnect) returns fast. `up()` joins any
     // in-flight teardown before creating a fresh interface, so the two never
@@ -308,7 +385,9 @@ impl Default for Daemon {
     fn default() -> Self {
         Self {
             wgapi: None,
-            wstunnel: None,
+            tunnel: None,
+            #[cfg(target_os = "linux")]
+            dns_via_resolvectl: false,
             teardown: None,
             api_lock: Arc::new(Mutex::new(())),
         }
@@ -322,24 +401,28 @@ impl Daemon {
 
     fn up(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let cfg = load_config()?;
+        let (host, port) = tunnel_target(&cfg);
+
         if self.is_up() {
             log("up: already up");
-            // The adapter is up. If the tunnel child died since then, restart it
-            // so a retry can actually reconnect instead of "already up" but dead.
-            if let Some(child) = self.wstunnel.as_mut() {
-                if child.try_wait().ok().flatten().is_some() {
-                    log("up: wstunnel died, restarting");
-                    let new_child = start_wstunnel(&cfg).map_err(|e| {
-                        let msg = format!("wstunnel restart failed: {e}");
+            // If the in-process tunnel stopped on its own, restart it so a retry
+            // can reconnect instead of reporting "already up" while dead.
+            if let Some(tunnel) = &self.tunnel {
+                if tunnel.is_finished() {
+                    log("up: tunnel stopped, restarting");
+                    let new_tunnel = Tunnel::start(host, port).map_err(|e| {
+                        let msg = format!("tunnel restart failed: {e}");
                         log(&msg);
                         msg
                     })?;
-                    self.wstunnel = Some(new_child);
-                    log("up: wstunnel restarted");
+                    self.tunnel = Some(new_tunnel);
+                    wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20))?;
+                    log("up: tunnel restarted");
                 }
             }
             return Ok(());
         }
+
         let _api_guard = match self.api_lock.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -347,27 +430,18 @@ impl Daemon {
         let start = Instant::now();
         log("up: start");
 
-        // If a previous `down` is still tearing down the WireGuardNT adapter
-        // in the background, wait for it so we don't race the create below.
-        // The teardown usually has a head start (disconnect happened earlier),
-        // so this rarely blocks for long.
+        // Wait for any background WireGuard teardown before creating a fresh interface.
         if let Some(t) = self.teardown.take() {
             let _ = t.join();
             log("up: waited for previous teardown");
         }
 
-        // Reap our own stale child handle if a previous `up` died part-way.
-        // Kill but don't block on `wait()` (wstunnel exits slowly); the
-        // `kill_stale_wstunnel()` force-kill below handles any remainder.
-        if let Some(mut child) = self.wstunnel.take() {
-            let _ = child.kill();
-            drop(child);
-            log("up: cleaned stale wstunnel handle");
+        // Abort any leftover in-process tunnel from a partial startup.
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.stop();
+            log("up: stopped stale tunnel handle");
         }
 
-        // Make sure no leftover wstunnel or WireGuard adapter is still around
-        // from a previous session before bringing the tunnel up fresh.
-        kill_stale_wstunnel();
         cleanup_stale_interface();
 
         let name = ifname();
@@ -377,32 +451,24 @@ impl Daemon {
         #[cfg(target_os = "macos")]
         let mut wgapi = WGApi::<defguard_wireguard_rs::Userspace>::new(name.clone())?;
 
-        wgapi.create_interface()?;
-        log(&format!("up: interface created in {:?}", start.elapsed()));
-
-        // Start wstunnel BEFORE configuring the interface. Its local UDP
-        // tunnel endpoint (TUNNEL_PORT) only gets bound once its WebSocket
-        // connection to the remote server is up, which is the slow part.
-        // Spawning it first lets that happen while we prepare the adapter;
-        // then `wait_for_udp_port` makes sure the endpoint is listening before
-        // we configure the WireGuard peer. Otherwise the first handshake
-        // fires into an unbound port, fails, and WireGuard backs off
-        // ~1s, 2s, 4s... which is what made connecting take ~5-6s.
-        match start_wstunnel(&cfg) {
-            Ok(child) => {
-                self.wstunnel = Some(child);
-                log(&format!("up: wstunnel started in {:?}", start.elapsed()));
+        // Start the embedded wstunnel client before configuring peers so the
+        // WebSocket handshake runs while we build the WireGuard configuration.
+        match Tunnel::start(host, port) {
+            Ok(tunnel) => {
+                self.tunnel = Some(tunnel);
+                log(&format!("up: tunnel started in {:?}", start.elapsed()));
             }
             Err(e) => {
-                log(&format!("up: wstunnel failed to start: {e}"));
-                // Roll back so a retry brings everything up from scratch instead
-                // of leaving us in an "already up" state that never connects.
+                log(&format!("up: tunnel failed to start: {e}"));
                 if let Err(re) = wgapi.remove_interface() {
                     log(&format!("up: rollback remove_interface failed: {re}"));
                 }
                 return Err(e.into());
             }
         }
+
+        wgapi.create_interface()?;
+        log(&format!("up: interface created in {:?}", start.elapsed()));
 
         let mut peers = Vec::new();
         for p in &cfg.peers {
@@ -440,16 +506,19 @@ impl Daemon {
             fwmark: None,
         };
 
-        // Block until wstunnel's tunnel endpoint is actually listening. If the
-        // tunnel never comes up, fail loudly instead of silently never
-        // handshaking (and roll everything back).
-        wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20)).map_err(|e| {
+        // Block until wstunnel binds TUNNEL_PORT. If it times out (or the tunnel
+        // thread aborted early), roll back both the tunnel and interface cleanly.
+        if let Err(e) = wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20)) {
             log(&format!(
                 "up: tunnel port {TUNNEL_PORT} not ready after {:?}: {e}",
                 start.elapsed()
             ));
-            e
-        })?;
+            if let Some(tunnel) = self.tunnel.take() {
+                tunnel.stop();
+            }
+            let _ = wgapi.remove_interface();
+            return Err(e.into());
+        }
         log(&format!("up: tunnel port ready in {:?}", start.elapsed()));
 
         wgapi.configure_interface(&interface_config)?;
@@ -460,17 +529,22 @@ impl Daemon {
         wgapi.configure_peer_routing(&interface_config.peers)?;
 
         if !cfg.dns.is_empty() {
-            let dns_ips = cfg
+            let dns_ips: Vec<std::net::IpAddr> = cfg
                 .dns
                 .iter()
                 .map(|d| d.parse())
                 .collect::<Result<Vec<_>, _>>()?;
-            wgapi.configure_dns(&dns_ips, &[])?;
-            log(&format!("up: dns configured in {:?}", start.elapsed()));
+            #[cfg(target_os = "linux")]
+            {
+                self.dns_via_resolvectl = configure_linux_dns(&wgapi, &name, &dns_ips);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                wgapi.configure_dns(&dns_ips, &[])?;
+                log(&format!("up: dns configured in {:?}", start.elapsed()));
+            }
         }
 
-        // Keep the api handle alive for the lifetime of this daemon process so
-        // the WireGuardNT adapter persists while we are "up".
         self.wgapi = Some(wgapi);
 
         log(&format!("up: done in {:?}", start.elapsed()));
@@ -485,31 +559,21 @@ impl Daemon {
         let start = Instant::now();
         log("down: start");
 
-        // Kill wstunnel by its own handle, but don't block on `wait()` —
-        // wstunnel can take ~4s to fully exit. The next `up()` force-kills
-        // any lingering wstunnel by name, so detaching here keeps `down()`
-        // (and thus UI disconnect -> reconnect) fast.
-        let wstunnel_killed = if let Some(mut child) = self.wstunnel.take() {
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.stop();
             log(&format!(
-                "down: wstunnel child killed (elapsed {:?})",
+                "down: tunnel stopped (elapsed {:?})",
                 start.elapsed()
             ));
-            let _ = child.kill();
-            drop(child);
-            true
         } else {
-            log("down: no wstunnel child to kill");
-            false
-        };
+            log("down: no active tunnel to stop");
+        }
 
-        // Remove the interface now that we hold its api handle. WireGuardNT
-        // adapter teardown (closing the adapter) can take ~4s, so run it on a
-        // background thread and return to the client immediately — this is what
-        // makes disconnect -> reconnect feel instant. The teardown thread
-        // re-acquires `api_lock` for its whole duration so the status reader
-        // cannot `get_config` on the adapter while it's being closed (which
-        // would otherwise race and panic). `up()` joins this thread before
-        // recreating the adapter, so create never races it either.
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.dns_via_resolvectl) {
+            revert_linux_dns(&ifname());
+        }
+
         let interface_removed = if let Some(wgapi) = self.wgapi.take() {
             log(&format!(
                 "down: removing interface (elapsed {:?})",
@@ -532,17 +596,8 @@ impl Daemon {
             false
         };
 
-        // Safety net: clear any orphaned wstunnel/adapter left by a crashed
-        // daemon that we never owned a handle to. When we just tore down our
-        // own resources cleanly this is redundant, and the create+remove probe
-        // in `cleanup_stale_interface` is slow (~1s), which made a quick
-        // disconnect -> reconnect feel unresponsive. Only fall through to it
-        // when something was already missing.
         if !interface_removed {
             cleanup_stale_interface();
-        }
-        if !wstunnel_killed {
-            kill_stale_wstunnel();
         }
 
         log(&format!("down: done in {:?}", start.elapsed()));
@@ -723,11 +778,10 @@ fn send_unreachable_report(process_name: &str, ips: &[String]) -> Result<(), Str
 }
 
 /// Run `talku-cli daemon` (the dev/manual fallback when the TalkUCLI service is
-/// not registered/enrolled). It serves the exact same named-pipe protocol
-/// (`\\.\pipe\TalkUCLI` → `ping`/`up`/`down`/`status`) that the Windows service
-/// serves in-process, so the app talks to it identically whether the daemon is
-/// running as the service or as a manually-started process.
-#[cfg(windows)]
+/// not registered/enrolled). It serves the exact same IPC protocol
+/// (`ping`/`up`/`down`/`status`) that the Windows service serves in-process, so
+/// the app talks to it identically whether the daemon is running as the service
+/// or as a manually-started process.
 fn run_daemon() -> ExitCode {
     let daemon = Arc::new(Mutex::new(Daemon::default()));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -740,33 +794,129 @@ fn run_daemon() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    log("daemon: starting named-pipe server on \\\\.\\pipe\\TalkUCLI");
+    log(&format!(
+        "daemon: starting IPC server on {}",
+        socket_description()
+    ));
     let unreachable_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _ = runtime.block_on(run_pipe_server(daemon, unreachable_busy));
-    ExitCode::SUCCESS
+    match runtime.block_on(run_socket_server(daemon, unreachable_busy)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log(&format!(
+                "daemon: failed to serve {}: {e}",
+                socket_description()
+            ));
+            ExitCode::from(1)
+        }
+    }
 }
 
-#[cfg(not(windows))]
-fn run_daemon() -> ExitCode {
-    eprintln!("daemon (named pipe) mode is only supported on Windows");
-    ExitCode::from(1)
-}
-
+#[cfg(windows)]
 const SERVICE_NAME: &str = "TalkUCLI";
-const PIPE_NAME: &str = r"\\.\pipe\TalkUCLI";
 /// Win32 ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, returned by
 /// `service_dispatcher::start` when this process was NOT started by the
 /// Service Control Manager (i.e. it was run from a shell). We use that to fall
 /// back to the normal CLI argument mode in development / manual debugging.
+#[cfg(windows)]
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+
+/// Human-readable form of the IPC endpoint, for logs and error messages.
+#[cfg(windows)]
+fn socket_description() -> String {
+    r"\\.\pipe\TalkUCLI".to_string()
+}
+
+#[cfg(unix)]
+const DEFAULT_SOCKET_PATH: &str = "/run/talku/talku-cli.sock";
+
+/// Filesystem path of the Unix-domain socket. `TALKU_SOCKET` overrides it so a
+/// development daemon and app can agree on a private location without root.
+#[cfg(unix)]
+fn socket_path() -> std::path::PathBuf {
+    std::env::var_os("TALKU_SOCKET")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_SOCKET_PATH))
+}
+
+#[cfg(unix)]
+fn socket_description() -> String {
+    socket_path().display().to_string()
+}
+
+/// Create the platform-local listener. Windows keeps the named pipe and the
+/// Everyone DACL the installer/service has always used; Unix binds a
+/// filesystem socket with mode 0666 and authorizes every caller via kernel
+/// `SO_PEERCRED` + Polkit (`com.p0wer.talku.manage`).
+fn create_socket_listener() -> std::io::Result<interprocess::local_socket::tokio::Listener> {
+    #[cfg(unix)]
+    {
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = socket_path();
+        if let Some(parent) = path.parent() {
+            // Best-effort: the packaged service creates /run/talku through its
+            // systemd unit (RuntimeDirectory=). In dev this makes a private
+            // TALKU_SOCKET location work without extra setup.
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let bind = || -> std::io::Result<interprocess::local_socket::tokio::Listener> {
+            let name = path.as_path().to_fs_name::<GenericFilePath>()?;
+            let listener = ListenerOptions::new().name(name).create_tokio()?;
+            // Set 0666 explicitly without mutating the process-wide umask in a
+            // multi-threaded Tokio runtime. Authorization happens per-connection
+            // via `SO_PEERCRED` + Polkit.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+            Ok(listener)
+        };
+
+        match bind() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                // A previous daemon may have died without removing its socket
+                // file (SIGTERM/SIGKILL skips `Drop`). Probe the endpoint: if
+                // nothing is listening, remove the corpse and bind again. If a
+                // live daemon still answers, keep the error so we never take
+                // over an endpoint that is genuinely in use.
+                use std::os::unix::net::UnixStream;
+                if UnixStream::connect(&path).is_ok() {
+                    return Err(e);
+                }
+                std::fs::remove_file(&path)?;
+                bind()
+            }
+            other => other,
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+
+        // Same DACL as the previous hand-rolled pipe server: Everyone may use
+        // the pipe, so the non-elevated UI can reach the SYSTEM service.
+        let sddl = widestring::U16CString::from_str("D:(A;;GA;;;WD)").map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SDDL literal")
+        })?;
+        let descriptor = SecurityDescriptor::deserialize(sddl.as_ucstr())?;
+        let name = "TalkUCLI".to_ns_name::<GenericNamespaced>()?;
+        ListenerOptions::new()
+            .name(name)
+            .security_descriptor(descriptor)
+            .create_tokio()
+    }
+}
 
 // Registers the service entry point that the Service Control Manager calls.
 #[cfg(windows)]
 windows_service::define_windows_service!(ffi_service_main, service_main);
 
 /// Entry point invoked by the SCM on a dedicated thread. `arguments` is the
-/// service-specific argument vector; we spawn a tokio named-pipe server that
-/// serves `ping`/`up`/`down`/`status` over `\\.\pipe\TalkUCLI`.
+/// service-specific argument vector; we spawn a tokio IPC server that serves
+/// `ping`/`up`/`down`/`status` over the platform local socket (the
+/// `\\.\pipe\TalkUCLI` named pipe on Windows).
 #[cfg(windows)]
 fn service_main(_arguments: Vec<std::ffi::OsString>) {
     use windows_service::service::{
@@ -813,11 +963,11 @@ fn service_main(_arguments: Vec<std::ffi::OsString>) {
     }
 
     let daemon = Arc::new(Mutex::new(Daemon::default()));
-    let daemon_for_pipe = daemon.clone();
+    let daemon_for_server = daemon.clone();
     let unreachable_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Host the tokio named-pipe server on a background thread. We keep the
-    // service thread blocked here so the service stays alive until stopped.
+    // Host the tokio IPC server on a background thread. We keep the service
+    // thread blocked here so the service stays alive until stopped.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -833,7 +983,7 @@ fn service_main(_arguments: Vec<std::ffi::OsString>) {
     let _runtime_thread = {
         let runtime = runtime;
         std::thread::spawn(move || {
-            let _ = runtime.block_on(run_pipe_server(daemon_for_pipe, unreachable_busy));
+            let _ = runtime.block_on(run_socket_server(daemon_for_server, unreachable_busy));
         })
     };
 
@@ -862,121 +1012,68 @@ fn service_stopped_status() -> windows_service::service::ServiceStatus {
     }
 }
 
-/// Runs the tokio named-pipe server for the life of the service/daemon. Accepts
-/// clients one at a time but never stops: after each connection is fully
-/// served, a fresh server instance is created so the pipe stays open and future
-/// clients keep working. Also logs a heartbeat every 2s proving the daemon is
-/// still alive and the pipe is still listening.
-#[cfg(windows)]
-async fn run_pipe_server(
+/// Runs the local-socket server for the life of the service/daemon. On Windows
+/// this is a named pipe and on Unix a filesystem Unix-domain socket; the
+/// `interprocess` crate handles the per-connection pipe-instance dance for us.
+/// Accepts connections forever, serving each one on its own task so a slow
+/// command cannot block a liveness probe.
+async fn run_socket_server(
     daemon: Arc<Mutex<Daemon>>,
     unreachable_busy: Arc<std::sync::atomic::AtomicBool>,
-) {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    use tokio::net::windows::named_pipe::ServerOptions;
-    use tokio::time;
-
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-
-    let sddl = "D:(A;;GA;;;WD)\0";
-    let wide_sddl: Vec<u16> = sddl.encode_utf16().collect();
-    let mut sd_ptr = ptr::null_mut();
-
-    let success = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd_ptr,
-            ptr::null_mut(),
-        )
-    };
-
-    if success == 0 {
-        log(&format!(
-            "service: SDDL conversion failed: {}",
-            std::io::Error::last_os_error()
-        ));
-        return;
-    }
-
-    // 2. WRAP the Security Descriptor in a SECURITY_ATTRIBUTES struct
-    let mut sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd_ptr,
-        bInheritHandle: 0,
-    };
-
-    // Create the initial pipe instance
-    let mut server = match unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void)
-    } {
-        Ok(s) => s,
+) -> std::io::Result<()> {
+    let listener = match create_socket_listener() {
+        Ok(listener) => listener,
         Err(e) => {
-            log(&format!("service: failed to create initial pipe: {e}"));
-            unsafe {
-                LocalFree(sd_ptr as _);
-            }
-            return;
+            log(&format!(
+                "service: failed to create listener on {}: {e}",
+                socket_description()
+            ));
+            return Err(e);
         }
     };
 
-    log("service: pipe server listening");
+    log(&format!("service: listening on {}", socket_description()));
 
     loop {
-        if let Err(e) = server.connect().await {
-            log(&format!("service: pipe connect failed: {e}"));
-            break;
-        }
-
-        let daemon_c = daemon.clone();
-        let busy = unreachable_busy.clone();
-        tokio::spawn(handle_pipe_conn(daemon_c, busy, server));
-
-        // 3. APPLY the custom security attributes directly inline (No closure needed!)
-        match unsafe {
-            ServerOptions::new()
-                .create_with_security_attributes_raw(PIPE_NAME, &mut sa as *mut _ as *mut c_void)
-        } {
-            Ok(next) => server = next,
+        match listener.accept().await {
+            Ok(stream) => {
+                let daemon = daemon.clone();
+                let busy = unreachable_busy.clone();
+                tokio::spawn(handle_conn(daemon, busy, stream));
+            }
             Err(e) => {
-                log(&format!(
-                    "service: failed to create next pipe instance: {e}"
-                ));
-                break;
+                // A single failed accept should not kill the daemon: log it,
+                // back off briefly, and keep the endpoint alive for the next
+                // client (e.g. a truncated connection during startup).
+                log(&format!("service: accept failed: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-    }
-
-    // Clean up the security descriptor if the loop ever breaks
-    unsafe {
-        LocalFree(sd_ptr as _);
     }
 }
 
-/// Serves a single persistent named-pipe connection: loops reading
-/// newline-terminated commands, dispatching each against the shared `Daemon`,
-/// and writing back a newline-terminated reply for each, until the client
-/// disconnects. Protocol: `ping` -> `pong`, else `up`/`down`/`status` ->
-/// `ok`/`error ...`. This keeps the connection open (websocket-style) so one
-/// client can issue many commands without reconnecting.
-#[cfg(windows)]
-async fn handle_pipe_conn(
+/// Serves a single persistent connection: loops reading newline-terminated
+/// commands, dispatching each against the shared `Daemon`, and writing back a
+/// newline-terminated reply for each, until the client disconnects. Protocol:
+/// `ping` -> `pong`, else `up [client-version]`/`down`/`status`/`delete-config`/
+/// `unreachable` -> `ok`/`error ...`.
+async fn handle_conn(
     daemon: Arc<Mutex<Daemon>>,
     unreachable_busy: Arc<std::sync::atomic::AtomicBool>,
-    mut stream: tokio::net::windows::named_pipe::NamedPipeServer,
+    mut stream: interprocess::local_socket::tokio::Stream,
 ) {
     use tokio::io::AsyncWriteExt;
 
+    #[cfg(unix)]
+    let peer_creds = {
+        use interprocess::local_socket::traits::StreamCommon;
+        stream.peer_creds().ok()
+    };
+    #[cfg(unix)]
+    let mut status_authorized = false;
+
     loop {
-        let Some(cmd) = read_pipe_command(&mut stream).await else {
+        let Some(cmd) = read_command(&mut stream).await else {
             break; // client disconnected or error
         };
         if cmd.is_empty() {
@@ -984,14 +1081,74 @@ async fn handle_pipe_conn(
         }
         log(&format!("command received: {cmd}"));
 
-        // Liveness probe: answered instantly, before taking the daemon mutex or
-        // api_lock, so the app can detect a running daemon even mid-teardown.
+        // Liveness probe: answered instantly, before auth or taking the daemon
+        // mutex, so the app can detect a running daemon even mid-teardown.
         if cmd == "ping" {
             if let Err(e) = stream.write_all(b"pong\n").await {
                 log(&format!("service: write failed on ping: {e}"));
                 break;
             }
             continue;
+        }
+
+        #[cfg(unix)]
+        {
+            let is_status = cmd == "status";
+            if !(is_status && status_authorized) {
+                if let Err(e) = auth::authorize_peer(peer_creds).await {
+                    log(&format!("auth: denied '{cmd}': {e}"));
+                    let buf = format!("error {e}\n");
+                    if let Err(we) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on auth error: {we}"));
+                        break;
+                    }
+                    continue;
+                }
+                status_authorized = true;
+            }
+        }
+
+        if cmd == "delete-config" {
+            let response = match config::delete_config_file(&default_config_path()) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("error {e}"),
+            };
+            let buf = format!("{response}\n");
+            if let Err(e) = stream.write_all(buf.as_bytes()).await {
+                log(&format!("service: delete-config write failed: {e}"));
+                break;
+            }
+            continue;
+        }
+
+        // `up [client-version]`: when a client version is supplied, ensure the
+        // daemon-owned config cache is up to date BEFORE locking `daemon`.
+        if cmd == "up" || cmd.starts_with("up ") {
+            let version_arg = cmd.split_whitespace().nth(1);
+            if let Some(raw_ver) = version_arg {
+                let parsed = raw_ver
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let Some(client_version) = parsed else {
+                    let buf = format!("error invalid client version: {raw_ver}\n");
+                    if let Err(e) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on bad version: {e}"));
+                        break;
+                    }
+                    continue;
+                };
+                if let Err(e) =
+                    config::ensure_config_up_to_date(&default_config_path(), client_version).await
+                {
+                    let buf = format!("error {e}\n");
+                    if let Err(we) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on config error: {we}"));
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
 
         // `unreachable <process-name> [seconds]`: listen over the given process
@@ -1056,23 +1213,28 @@ async fn handle_pipe_conn(
                 Err(p) => p.into_inner(),
             };
             let cmd_ref = cmd.as_str();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd_ref {
-                "up" => match daemon.up() {
-                    Ok(()) => "ok".to_string(),
-                    Err(e) => format!("error {e}"),
-                },
-                "down" => match daemon.down() {
-                    Ok(()) => "ok".to_string(),
-                    Err(e) => format!("error {e}"),
-                },
-                "status" => {
-                    let _guard = match daemon.api_lock.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    status_line().unwrap_or_else(|e| format!("error {e}"))
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if cmd_ref == "up" || cmd_ref.starts_with("up ") {
+                    match daemon.up() {
+                        Ok(()) => "ok".to_string(),
+                        Err(e) => format!("error {e}"),
+                    }
+                } else {
+                    match cmd_ref {
+                        "down" => match daemon.down() {
+                            Ok(()) => "ok".to_string(),
+                            Err(e) => format!("error {e}"),
+                        },
+                        "status" => {
+                            let _guard = match daemon.api_lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            status_line().unwrap_or_else(|e| format!("error {e}"))
+                        }
+                        other => format!("error unknown command: {other}"),
+                    }
                 }
-                other => format!("error unknown command: {other}"),
             })) {
                 Ok(resp) => resp,
                 Err(_) => "error internal".to_string(),
@@ -1089,15 +1251,12 @@ async fn handle_pipe_conn(
     log("service: client disconnected");
 }
 
-/// Read a single newline-terminated command directly from the pipe stream,
+/// Read a single newline-terminated command directly from the connection,
 /// chunk-by-chunk, stopping at the first `\n`. Returns `None` if the client
 /// disconnects or a read error occurs. Reading straight from `stream` (rather
 /// than through a BufReader that would borrow it) lets the caller freely
 /// interleave reads and writes on the same persistent connection.
-#[cfg(windows)]
-async fn read_pipe_command(
-    stream: &mut tokio::net::windows::named_pipe::NamedPipeServer,
-) -> Option<String> {
+async fn read_command(stream: &mut interprocess::local_socket::tokio::Stream) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
     let mut line = Vec::with_capacity(64);
@@ -1131,6 +1290,8 @@ fn main() -> ExitCode {
     // process may be started by the Service Control Manager, a scheduled task,
     // or the installer, all of which set the CWD to something unrelated, so we
     // pin the working directory to the directory containing this executable.
+    init_logging();
+
     if let Ok(dir) = exe_dir() {
         let _ = std::env::set_current_dir(&dir);
     }
@@ -1155,14 +1316,6 @@ fn main() -> ExitCode {
         }
     }
 
-    cli_main()
-}
-
-#[cfg(not(windows))]
-fn main() -> ExitCode {
-    if let Ok(dir) = exe_dir() {
-        let _ = std::env::set_current_dir(&dir);
-    }
     cli_main()
 }
 
@@ -1291,4 +1444,15 @@ fn cli_main() -> ExitCode {
 fn status() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", status_line()?);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_in_path_detects_existing_and_missing_binaries() {
+        assert!(command_in_path("sh"));
+        assert!(!command_in_path("talku-nonexistent-binary-xyz"));
+    }
 }

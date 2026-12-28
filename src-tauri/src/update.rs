@@ -1,13 +1,24 @@
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, path::Path, path::PathBuf, time::Duration};
 
 use tauri::ipc::Channel;
 use tauri_plugin_opener::OpenerExt;
 
 /// Where TalkU releases are published. Users download new versions from here.
-const RELEASES_URL: &str = "https://github.com/JustYousefSameh/TalkU/releases";
+const RELEASES_URL: &str = "https://github.com/xmope/TalkU/releases";
 
-/// Every release ships its NSIS installer under this name (see the v3.0 release).
-const INSTALLER_ASSET: &str = "TalkU.exe";
+/// Fallback installer asset name used by older/manual releases (e.g. v3.0).
+const LEGACY_INSTALLER_ASSET: &str = "TalkU.exe";
+
+/// Cached update-check state for the current app session so reopening the
+/// window from the tray does not re-query GitHub or re-open a dismissed prompt.
+#[derive(Clone, Default)]
+pub struct UpdateState {
+    pub checked: bool,
+    pub available_version: Option<String>,
+    pub dismissed: bool,
+}
+
+pub type SharedUpdateState = std::sync::Arc<std::sync::Mutex<UpdateState>>;
 
 /// Download progress sent to the frontend after every chunk. The frontend
 /// works out the percentage and speed from this.
@@ -18,12 +29,43 @@ pub struct DownloadProgress {
 }
 
 /// Tells the frontend whether a newer TalkU is out. Returns its version
-/// (e.g. `"3.1"`), or `None` if we're already up to date.
+/// (e.g. `"3.1"`), or `None` if we're already up to date (or on non-Windows
+/// platforms, where updates are handled by package managers / AUR).
 #[tauri::command]
-pub async fn check_for_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    Ok(newer_release_tag(&app)
+pub async fn check_for_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SharedUpdateState>,
+) -> Result<Option<String>, String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(None);
+    }
+
+    if let Ok(s) = state.lock() {
+        if s.checked {
+            return Ok(s.available_version.clone());
+        }
+    }
+
+    let version = newer_release_tag(&app)
         .await?
-        .map(|tag| tag.trim_start_matches(['v', 'V']).to_string()))
+        .map(|tag| tag.trim_start_matches(['v', 'V']).to_string());
+
+    if let Ok(mut s) = state.lock() {
+        s.checked = true;
+        s.available_version = version.clone();
+    }
+
+    Ok(version)
+}
+
+/// Remembers that the user dismissed the update dialog for this session so
+/// tray restores keep the top-bar pill without re-opening the modal.
+#[tauri::command]
+pub fn dismiss_update_prompt(state: tauri::State<'_, SharedUpdateState>) -> Result<(), String> {
+    if let Ok(mut s) = state.lock() {
+        s.dismissed = true;
+    }
+    Ok(())
 }
 
 /// Downloads the newest installer, starts it and closes TalkU, reporting
@@ -37,6 +79,15 @@ pub async fn install_update(
     app: tauri::AppHandle,
     on_progress: Channel<DownloadProgress>,
 ) -> Result<(), String> {
+    if !cfg!(target_os = "windows") {
+        return Err("In-app updates are only supported on Windows".to_string());
+    }
+
+    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = INSTALLING
+        .try_lock()
+        .map_err(|_| "An update is already in progress".to_string())?;
+
     let tag = newer_release_tag(&app)
         .await?
         .ok_or("TalkU is already up to date")?;
@@ -61,13 +112,25 @@ pub async fn install_update(
 /// than the version we're running.
 ///
 /// Visiting `releases/latest` makes GitHub redirect to the newest release's
-/// tag page, so we just read that redirect instead of calling the GitHub API.
-/// The API only allows 60 requests per hour per IP, and many of our users
-/// share one public IP, so it would start failing for them.
+/// tag page, so we follow safe `github.com` HTTPS redirects (handling future
+/// repo renames) and stop as soon as we reach `/releases/tag/`.
 async fn newer_release_tag(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while checking for updates");
+        }
+        if attempt.url().scheme() != "https" || attempt.url().host_str() != Some("github.com") {
+            return attempt.error("Unexpected redirect host while checking for updates");
+        }
+        if attempt.url().path().contains("/releases/tag/") {
+            return attempt.stop();
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::Client::builder()
-        // We want the redirect itself, not the page it points to.
-        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .redirect(policy)
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
@@ -76,20 +139,63 @@ async fn newer_release_tag(app: &tauri::AppHandle) -> Result<Option<String>, Str
         .send()
         .await
         .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or("GitHub did not return the latest release location")?;
-    let tag = location
-        .rsplit_once("/tag/")
-        .map(|(_, tag)| tag)
-        .ok_or_else(|| format!("Unexpected latest release location: {location}"))?;
+
+    let tag = if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("GitHub did not return the latest release location")?;
+        extract_tag_from_url(location)
+            .ok_or_else(|| format!("Unexpected latest release location: {location}"))?
+    } else if response.status().is_success() {
+        match extract_tag_from_url(response.url().as_str()) {
+            Some(tag) => tag,
+            None => return Ok(None),
+        }
+    } else {
+        return Err(format!("GitHub returned status {}", response.status()));
+    };
 
     // `is_newer` only passes plain version tags like `v3.1`, so the tag is
     // safe to put in URLs and file names.
     let current = app.package_info().version.to_string();
     Ok(is_newer(tag, &current).then(|| tag.to_string()))
+}
+
+/// Pulls the release tag out of a GitHub `/releases/tag/<tag>` URL, stripping
+/// any query string, fragment, or trailing path segments.
+fn extract_tag_from_url(url: &str) -> Option<&str> {
+    let (_, rest) = url.rsplit_once("/releases/tag/")?;
+    let tag = rest.split(['?', '#', '/']).next()?;
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// Returns candidate Windows installer filenames for `tag`, ordered from the
+/// current CI NSIS output (`TalkU_<ver>_x64-setup.exe`) down to the legacy
+/// manual release name (`TalkU.exe`).
+fn installer_asset_candidates(tag: &str) -> Vec<String> {
+    let ver = tag.trim_start_matches(['v', 'V']);
+    let mut candidates = vec![format!("TalkU_{ver}_x64-setup.exe")];
+    if ver.split('.').count() == 2 {
+        candidates.push(format!("TalkU_{ver}.0_x64-setup.exe"));
+    }
+    candidates.push(LEGACY_INSTALLER_ASSET.to_string());
+    candidates
+}
+
+/// Best-effort removal of previously downloaded TalkU installers from `dir`.
+fn cleanup_stale_installers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("TalkU-") && name.ends_with("-setup.exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Downloads the installer of `tag` into the temp folder and returns its path.
@@ -110,18 +216,36 @@ async fn download_installer(
         .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut response = client
-        .get(format!("{RELEASES_URL}/download/{tag}/{INSTALLER_ASSET}"))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Failed to download the update: {e}"))?;
-    let total = response
-        .content_length()
-        .filter(|&len| len > 0)
-        .ok_or("GitHub did not say how big the update is")?;
 
-    let path = std::env::temp_dir().join(format!("TalkU-{tag}-setup.exe"));
+    let mut found = None;
+    for asset in installer_asset_candidates(tag) {
+        let response = client
+            .get(format!("{RELEASES_URL}/download/{tag}/{asset}"))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download the update: {e}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|e| format!("Failed to download the update: {e}"))?;
+        found = Some(response);
+        break;
+    }
+
+    let mut response =
+        found.ok_or_else(|| format!("No Windows installer found for release {tag}"))?;
+    let total = response.content_length().unwrap_or(0);
+
+    let temp_dir = std::env::temp_dir();
+    cleanup_stale_installers(&temp_dir);
+    let path = temp_dir.join(format!(
+        "TalkU-{tag}-{}-{}-setup.exe",
+        std::process::id(),
+        crate::now_epoch_ms()
+    ));
+
     let mut file = std::fs::File::create(&path)
         .map_err(|e| format!("Failed to save the update: {e}"))?;
     let mut received: u64 = 0;
@@ -136,7 +260,7 @@ async fn download_installer(
             received += chunk.len() as u64;
             let _ = on_progress.send(DownloadProgress { received, total });
         }
-        if received != total {
+        if received == 0 || (total > 0 && received != total) {
             return Err("The download was incomplete, please try again".to_string());
         }
         file.flush()
@@ -144,9 +268,9 @@ async fn download_installer(
     }
     .await;
 
-    // Never leave a broken installer lying around.
+    // Close the handle before returning the path or deleting a partial file.
+    drop(file);
     if result.is_err() {
-        drop(file);
         let _ = std::fs::remove_file(&path);
     }
     result.map(|()| path)
@@ -184,18 +308,66 @@ fn is_newer(tag: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{extract_tag_from_url, installer_asset_candidates, is_newer};
 
     #[test]
     fn compares_release_tags_with_app_version() {
         assert!(!is_newer("v3.0", "3.0.0"));
+        assert!(!is_newer("v3.1.0", "3.1.0"));
         assert!(is_newer("v3.1", "3.0.0"));
         assert!(is_newer("v3.0.1", "3.0.0"));
+        assert!(is_newer("v3.1.1", "3.1.0"));
         assert!(is_newer("v10.0", "9.9.9"));
         assert!(!is_newer("v2.3", "3.0.0"));
         assert!(!is_newer("Release", "3.0.0"));
         assert!(!is_newer("v3.1/../../evil", "3.0.0"));
         assert!(!is_newer("v+3.1", "3.0.0"));
         assert!(!is_newer("v3.1-beta", "3.0.0"));
+        assert!(!is_newer("", "3.0.0"));
+        assert!(!is_newer("v", "3.0.0"));
+    }
+
+    #[test]
+    fn extracts_tag_from_release_urls() {
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases/tag/v3.1.0"),
+            Some("v3.1.0")
+        );
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases/tag/v3.1?foo=1#bar"),
+            Some("v3.1")
+        );
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases/tag/v3.1/"),
+            Some("v3.1")
+        );
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases/latest"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_url("https://github.com/xmope/TalkU/releases/tag/"),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_installer_asset_candidates() {
+        assert_eq!(
+            installer_asset_candidates("v3.1.0"),
+            vec!["TalkU_3.1.0_x64-setup.exe", "TalkU.exe"]
+        );
+        assert_eq!(
+            installer_asset_candidates("v3.2"),
+            vec![
+                "TalkU_3.2_x64-setup.exe",
+                "TalkU_3.2.0_x64-setup.exe",
+                "TalkU.exe"
+            ]
+        );
     }
 }
