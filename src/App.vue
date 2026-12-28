@@ -70,21 +70,18 @@ watch(status, (next, prev) => {
     else if (next === "disconnected") playSound("disconnected");
 });
 
-// Mirror the VPN state into the tray icon
-async function syncTray(connected: boolean) {
-    try {
-        await invoke("set_tray_icon", { connected });
-    } catch (e) {
-        console.error("failed to set tray icon", e);
-    }
+// Serialize status updates so rapid transitions (e.g. disconnected ->
+// connecting -> connected) always reach Rust in order. Rust updates the tray
+// icon as part of `set_ui_status`, deduplicating redundant swaps.
+let statusSyncChain: Promise<void> = Promise.resolve();
+function syncStatusToBackend(next: Status) {
+    statusSyncChain = statusSyncChain
+        .then(() => invoke<void>("set_ui_status", { status: next }))
+        .catch((e) => console.error("failed to store UI status", e));
 }
 
-// Mirror the state into Rust so a window recreated from the tray restores it.
 watch(status, (next) => {
-    syncTray(next === "connected");
-    invoke("set_ui_status", { status: next }).catch((e) =>
-        console.error("failed to store UI status", e),
-    );
+    syncStatusToBackend(next);
 });
 
 let unlistenConnect: (() => void) | null = null;
@@ -95,7 +92,6 @@ const suppressContextMenu = (e: MouseEvent) => e.preventDefault();
 onMounted(async () => {
     window.addEventListener("contextmenu", suppressContextMenu);
     loadAudioCues();
-    syncTray(status.value === "connected");
     if (isRestored && status.value === "connecting") {
         sliderRef.value?.reconcileConnecting();
     }

@@ -33,6 +33,7 @@ struct UiState {
     status: UiStatus,
     connected_since_ms: Option<u64>,
     connected_users: Option<i32>,
+    tray_icon_connected: Option<bool>,
 }
 
 impl UiState {
@@ -483,9 +484,18 @@ fn get_ui_status(state: tauri::State<'_, SharedUiState>) -> Result<UiStatus, Str
 }
 
 #[tauri::command]
-fn set_ui_status(status: UiStatus, state: tauri::State<'_, SharedUiState>) -> Result<(), String> {
-    let mut current = state.lock().map_err(|e| e.to_string())?;
-    current.set_status(status, now_epoch_ms());
+fn set_ui_status(
+    app: tauri::AppHandle,
+    status: UiStatus,
+    state: tauri::State<'_, SharedUiState>,
+) -> Result<(), String> {
+    {
+        let mut current = state.lock().map_err(|e| e.to_string())?;
+        current.set_status(status, now_epoch_ms());
+    }
+    if let Err(e) = sync_tray_icon(&app, status == UiStatus::Connected, state.inner()) {
+        log::warn!("failed to sync tray icon: {e}");
+    }
     Ok(())
 }
 
@@ -618,11 +628,55 @@ const TRAY_ICON_GREEN: &[u8] = include_bytes!("../icons/32x32.png");
 /// Recolor of the same logo in red (#f44336): shown when disconnected.
 const TRAY_ICON_RED: &[u8] = include_bytes!("../icons/32x32-red.png");
 
-/// Swap the tray icon to match the VPN state: `connected=true` shows the
-/// original green logo, `false` shows the red variant. The frontend calls this
-/// whenever the connection status changes.
-#[tauri::command]
-fn set_tray_icon(app: tauri::AppHandle, connected: bool) -> Result<(), String> {
+/// Serializes tray icon updates so rapid IPC calls can never swap the icon
+/// out of order, and deduplicates redundant writes to the same icon.
+static TRAY_ICON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
+static TRAY_TEMP_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Prepare a unique per-launch directory for Linux `libappindicator` temp icon
+/// PNGs. `tray-icon` resets its filename counter to 0 on every launch, and
+/// StatusNotifier hosts (e.g. Quickshell/Noctalia) can cache stale pixmaps by
+/// filename across runs, showing the wrong icon color after a relaunch.
+#[cfg(target_os = "linux")]
+fn prepare_tray_temp_dir() -> Option<std::path::PathBuf> {
+    let base_dir = dirs::runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tray-icon");
+
+    // Clean up stale TalkU temp dirs left by previous runs (safe because the
+    // single-instance plugin already ensured we are the sole instance).
+    if let Ok(entries) = std::fs::read_dir(&base_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("talku-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    let dir = base_dir.join(format!("talku-{}-{}", std::process::id(), now_epoch_ms()));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("failed to create tray icon temp dir {}: {e}", dir.display());
+        return None;
+    }
+    let _ = TRAY_TEMP_DIR.set(dir.clone());
+    Some(dir)
+}
+
+fn sync_tray_icon(
+    app: &tauri::AppHandle,
+    connected: bool,
+    state: &SharedUiState,
+) -> Result<(), String> {
+    let _tray_guard = TRAY_ICON_LOCK.lock().map_err(|e| e.to_string())?;
+    if let Ok(current) = state.lock() {
+        if current.tray_icon_connected == Some(connected) {
+            return Ok(());
+        }
+    }
+
     let tray = app
         .tray_by_id("main")
         .ok_or_else(|| "tray icon not found".to_string())?;
@@ -635,7 +689,22 @@ fn set_tray_icon(app: tauri::AppHandle, connected: bool) -> Result<(), String> {
         .map_err(|e| format!("failed to load tray icon: {e}"))?;
     tray.set_icon(Some(icon))
         .map_err(|e| format!("failed to set tray icon: {e}"))?;
+
+    if let Ok(mut current) = state.lock() {
+        current.tray_icon_connected = Some(connected);
+    }
     Ok(())
+}
+
+/// Swap the tray icon to match the VPN state: `connected=true` shows the
+/// original green logo, `false` shows the red variant.
+#[tauri::command]
+fn set_tray_icon(
+    app: tauri::AppHandle,
+    connected: bool,
+    state: tauri::State<'_, SharedUiState>,
+) -> Result<(), String> {
+    sync_tray_icon(&app, connected, state.inner())
 }
 #[derive(serde::Deserialize)]
 struct ConnectedUsersResponse {
@@ -1093,12 +1162,10 @@ pub fn run() {
             let exit_i = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &exit_i])?;
 
-            let _tray = TrayIconBuilder::with_id("main")
-                .icon(
-                    app.default_window_icon()
-                        .cloned()
-                        .expect("default window icon not found"),
-                )
+            let initial_icon = tauri::image::Image::from_bytes(TRAY_ICON_RED)
+                .expect("failed to load initial red tray icon");
+            let mut tray_builder = TrayIconBuilder::with_id("main")
+                .icon(initial_icon)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -1121,8 +1188,17 @@ pub fn run() {
                         app.exit(0);
                     }
                     _ => {}
-                })
-                .build(app)?;
+                });
+
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = prepare_tray_temp_dir() {
+                tray_builder = tray_builder.temp_dir_path(dir);
+            }
+
+            let _tray = tray_builder.build(app)?;
+            if let Ok(mut state) = app.state::<SharedUiState>().lock() {
+                state.tray_icon_connected = Some(false);
+            }
 
             // When launched at sign-in (registry Run entry on Windows, XDG
             // autostart `.desktop` on Linux — both pass `--autostart`), close
@@ -1166,12 +1242,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app_handle, event| {
-            // Closing the last window must not kill the tray app. Explicit
-            // exits (tray "Quit" -> app.exit(0)) carry a code and still exit.
-            if let RunEvent::ExitRequested { api, code, .. } = event {
-                if code.is_none() {
+            match event {
+                // Closing the last window must not kill the tray app. Explicit
+                // exits (tray "Quit" -> app.exit(0)) carry a code and still exit.
+                RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
                     api.prevent_exit();
                 }
+                RunEvent::Exit => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(dir) = TRAY_TEMP_DIR.get() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+                _ => {}
             }
         });
 }
@@ -1208,6 +1291,20 @@ mod tests {
 
         state.set_status(UiStatus::Connecting, 13_000);
         assert_eq!(state.connected_since_ms, None);
+    }
+
+    #[test]
+    fn ui_state_tracks_tray_icon_independently() {
+        let mut state = UiState::default();
+        assert_eq!(state.tray_icon_connected, None);
+
+        state.tray_icon_connected = Some(false);
+        state.set_status(UiStatus::Connected, 1_000);
+        assert_eq!(state.tray_icon_connected, Some(false));
+
+        state.tray_icon_connected = Some(true);
+        state.set_status(UiStatus::Disconnected, 2_000);
+        assert_eq!(state.tray_icon_connected, Some(true));
     }
 
     #[test]

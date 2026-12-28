@@ -293,6 +293,74 @@ fn wait_for_udp_port(port: u16, timeout: Duration) -> Result<(), String> {
     ))
 }
 
+/// Check whether `cmd` exists as a file in any directory on `PATH`.
+#[cfg(target_os = "linux")]
+fn command_in_path(cmd: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
+    })
+}
+
+/// Best-effort DNS configuration on Linux across `openresolv`, `systemd-resolved`,
+/// and plain `/etc/resolv.conf` setups. Returns `true` when DNS was applied via
+/// `resolvectl` so `down()` knows to revert it. Never aborts `up()` — TalkU is a
+/// split-tunnel VPN and still works with the host's existing DNS.
+#[cfg(target_os = "linux")]
+fn configure_linux_dns(
+    wgapi: &WGApi<defguard_wireguard_rs::Kernel>,
+    ifname: &str,
+    dns_ips: &[std::net::IpAddr],
+) -> bool {
+    if command_in_path("resolvconf") {
+        match wgapi.configure_dns(dns_ips, &[]) {
+            Ok(()) => {
+                log("up: dns configured via resolvconf");
+                return false;
+            }
+            Err(e) => {
+                log(&format!("up: resolvconf failed ({e}); trying resolvectl"));
+            }
+        }
+    }
+
+    if command_in_path("resolvectl") {
+        let output = std::process::Command::new("resolvectl")
+            .arg("dns")
+            .arg(ifname)
+            .args(dns_ips.iter().map(|ip| ip.to_string()))
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                log("up: dns configured via resolvectl");
+                return true;
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log(&format!(
+                    "up: resolvectl failed ({}); using host DNS",
+                    stderr.trim()
+                ));
+            }
+            Err(e) => {
+                log(&format!("up: resolvectl error ({e}); using host DNS"));
+            }
+        }
+    } else {
+        log(
+            "up: skipping DNS configuration (neither resolvconf nor active systemd-resolved available); using host DNS",
+        );
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn revert_linux_dns(ifname: &str) {
+    let _ = std::process::Command::new("resolvectl")
+        .args(["revert", ifname])
+        .output();
+}
+
 /// Holds all long-lived state for the daemon so it can bring the tunnel up and
 /// down on demand without exiting (which would otherwise close the leaked
 /// WireGuardNT adapter handle). Keeping the WGApi alive inside the daemon is
@@ -301,6 +369,8 @@ fn wait_for_udp_port(port: u16, timeout: Duration) -> Result<(), String> {
 struct Daemon {
     wgapi: Option<WGApi<defguard_wireguard_rs::Kernel>>,
     tunnel: Option<Tunnel>,
+    #[cfg(target_os = "linux")]
+    dns_via_resolvectl: bool,
     // Runs the slow WireGuardNT adapter teardown off the ctrl-handler thread
     // so `down()` (and hence UI disconnect) returns fast. `up()` joins any
     // in-flight teardown before creating a fresh interface, so the two never
@@ -316,6 +386,8 @@ impl Default for Daemon {
         Self {
             wgapi: None,
             tunnel: None,
+            #[cfg(target_os = "linux")]
+            dns_via_resolvectl: false,
             teardown: None,
             api_lock: Arc::new(Mutex::new(())),
         }
@@ -457,13 +529,20 @@ impl Daemon {
         wgapi.configure_peer_routing(&interface_config.peers)?;
 
         if !cfg.dns.is_empty() {
-            let dns_ips = cfg
+            let dns_ips: Vec<std::net::IpAddr> = cfg
                 .dns
                 .iter()
                 .map(|d| d.parse())
                 .collect::<Result<Vec<_>, _>>()?;
-            wgapi.configure_dns(&dns_ips, &[])?;
-            log(&format!("up: dns configured in {:?}", start.elapsed()));
+            #[cfg(target_os = "linux")]
+            {
+                self.dns_via_resolvectl = configure_linux_dns(&wgapi, &name, &dns_ips);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                wgapi.configure_dns(&dns_ips, &[])?;
+                log(&format!("up: dns configured in {:?}", start.elapsed()));
+            }
         }
 
         self.wgapi = Some(wgapi);
@@ -488,6 +567,11 @@ impl Daemon {
             ));
         } else {
             log("down: no active tunnel to stop");
+        }
+
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.dns_via_resolvectl) {
+            revert_linux_dns(&ifname());
         }
 
         let interface_removed = if let Some(wgapi) = self.wgapi.take() {
@@ -1360,4 +1444,15 @@ fn cli_main() -> ExitCode {
 fn status() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", status_line()?);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_in_path_detects_existing_and_missing_binaries() {
+        assert!(command_in_path("sh"));
+        assert!(!command_in_path("talku-nonexistent-binary-xyz"));
+    }
 }

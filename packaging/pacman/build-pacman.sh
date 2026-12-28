@@ -34,7 +34,7 @@ rm -f talku-*.pkg.tar.zst
 ar x "$deb"
 tar xzf control.tar.gz postinst prerm postrm
 
-makepkg -f --skipinteg --noconfirm
+makepkg -fd --skipinteg --noconfirm
 
 # makepkg emits directory entries in the tar and .MTREE. On Arch those
 # conflict with the `filesystem` package (notably /lib), so rebuild the
@@ -45,7 +45,7 @@ bsdtar -xf "$pkg" -C stripped
 bsdtar -xOf "$pkg" .MTREE | gzip -dc | grep -v 'type=dir' | gzip -n -9 -c > stripped/.MTREE
 (
     cd stripped
-    find . \( -type f -o -type l \) -printf '%P\0' | sort -z | bsdtar --null -cf ../clean.tar -T -
+    find . \( -type f -o -type l \) -printf '%P\0' | sort -z | bsdtar --uid 0 --gid 0 --uname root --gname root --null -cf ../clean.tar -T -
 )
 zstd -f -q clean.tar -o clean.tar.zst
 mv -f clean.tar.zst "$pkg"
