@@ -260,7 +260,7 @@ async function pollUntilConnected(): Promise<Status> {
 }
 
 .shockwave {
-    position: fixed;
+    position: absolute;
     bottom: 0px;
     width: 180px;
     height: 80px;
