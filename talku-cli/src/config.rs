@@ -1,6 +1,9 @@
-use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use defguard_wireguard_rs::key::Key;
+use serde::{Deserialize, Serialize};
 
 const API_URL: &str = "https://talku.ddns.net:8000/";
 
@@ -12,20 +15,6 @@ struct ClientKey<'a> {
     api_key: &'a str,
     #[serde(rename = "clientVersion")]
     client_version: f32,
-}
-
-/// The app version as the server's `clientVersion` float: `3.0.0` => `3.0`,
-/// `3.1.2` => `3.1`. The server rejects clients below its `requiredVersion`,
-/// so this comes from the real app version instead of a number we'd have to
-/// remember to bump by hand.
-///
-/// Heads up: because the server compares a decimal number, `3.10` arrives as
-/// `3.1` and looks *older* than `3.9`. Until the server compares versions
-/// properly, go from `3.9` straight to `4.0` instead of releasing `3.10`.
-pub fn client_version(major: u64, minor: u64) -> f32 {
-    format!("{major}.{minor}")
-        .parse()
-        .expect("two integers joined by a dot always parse as a float")
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -80,6 +69,67 @@ impl From<ConfigError> for String {
     }
 }
 
+/// Read a regular file into a UTF-8 string, refusing symlinks on Unix so a
+/// privileged daemon never follows an attacker-planted link.
+pub(crate) fn read_regular_file(path: &Path) -> io::Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file '{}'", path.display()),
+        ));
+    }
+
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), ConfigError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|e| ConfigError(format!("failed to create '{}': {e}", parent.display())))
+}
+
+fn temp_sibling_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "talkuwg.conf".to_string());
+    let tmp_name = format!("{file_name}.tmp.{pid}.{nanos}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
 /// Build a human-readable error for a non-success HTTP response.
 ///
 /// FastAPI/Starlette wrap HTTPException payloads in `{"detail": "..."}`, so
@@ -111,12 +161,9 @@ fn http_error_message(endpoint: &str, status: reqwest::StatusCode, body: &str) -
 pub async fn get_config_from_server(
     client_version: f32,
 ) -> Result<(ServerConfig, String), ConfigError> {
-    // Generate public and private key
     let keypair = Keypair::generate();
     let public_key = keypair.public_key;
     let private_key = keypair.private_key;
-
-    println!("Public Key: {public_key}");
 
     let client_key = ClientKey {
         client_pub_key: &public_key,
@@ -152,9 +199,7 @@ pub async fn get_config_from_server(
     Ok((server_config, private_key))
 }
 
-/// Query the server for the current client-config version number. Returns the
-/// number, or `None` when the server can't be reached (so a transient network
-/// failure never blocks connecting with a cached config).
+/// Query the server for the current client-config version number.
 pub async fn fetch_config_version() -> Result<u64, ConfigError> {
     let client = reqwest::Client::new();
     let response = client
@@ -194,7 +239,7 @@ pub struct Config {
     pub private_key: String,
 }
 
-fn write_config(path: &std::path::Path, config: &Config) -> Result<(), ConfigError> {
+fn format_config(config: &Config) -> String {
     let mut s = String::new();
     s.push_str("[Interface]\n");
     s.push_str(&format!("PrivateKey = {}\n", config.private_key));
@@ -221,36 +266,49 @@ fn write_config(path: &std::path::Path, config: &Config) -> Result<(), ConfigErr
         "ConfigVersion = {}\n",
         config.server.config_version
     ));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        // The file holds the WireGuard private key. Create it 0600 and force the
-        // mode on rewrite too (an existing file keeps whatever mode it had).
-        // The shared /var/lib/talku directory is group-talku, so the daemon can
-        // still read it while other users cannot.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| ConfigError(e.to_string()))?;
-        file.write_all(s.as_bytes())
-            .map_err(|e| ConfigError(e.to_string()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, s).map_err(|e| ConfigError(e.to_string()))
-    }
+    s
 }
 
-pub fn load_config(path: &std::path::Path) -> Result<Config, ConfigError> {
-    let content = std::fs::read_to_string(path).map_err(|e| ConfigError(e.to_string()))?;
+/// Atomically write the config file with mode `0600` on Unix and `O_NOFOLLOW`
+/// on the temp file so an existing file is never truncated in place or followed
+/// through a symlink.
+fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
+    ensure_parent_dir(path)?;
+    let contents = format_config(config);
+    let tmp_path = temp_sibling_path(path);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ConfigError(e.to_string()));
+    }
+
+    Ok(())
+}
+
+pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
+    let content = read_regular_file(path).map_err(|e| ConfigError(e.to_string()))?;
     let mut section = String::new();
     let mut kv: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for raw in content.lines() {
@@ -309,7 +367,7 @@ pub fn load_config(path: &std::path::Path) -> Result<Config, ConfigError> {
 
 /// Load the cached config version from disk (0 when the file is missing or does
 /// not carry a version).
-fn cached_config_version(path: &std::path::Path) -> u64 {
+fn cached_config_version(path: &Path) -> u64 {
     match load_config(path) {
         Ok(config) => config.server.config_version,
         Err(_) => 0,
@@ -317,93 +375,123 @@ fn cached_config_version(path: &std::path::Path) -> u64 {
 }
 
 /// Delete the cached config file. Used when several successive connection
-/// attempts failed: the cached `talkuwg.conf` is suspected to be stale (e.g.
-/// the server rotated the peer/address without bumping `config_version`, which
-/// the version-based check in `ensure_config_up_to_date` can't detect). Simply
-/// deleting the file makes the next connect hit `ensure_config_up_to_date`'s
-/// "missing config" path, which fetches a brand-new config from the server.
-pub fn delete_config_file(path: &std::path::Path) -> Result<(), ConfigError> {
+/// attempts failed so the next connect fetches a fresh config from the server.
+pub fn delete_config_file(path: &Path) -> Result<(), ConfigError> {
     match std::fs::remove_file(path) {
-        Ok(()) => {
-            println!("Deleted cached config at {path:?}");
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("No cached config to delete at {path:?}");
-            Ok(())
-        }
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ConfigError(e.to_string())),
     }
 }
 
 /// Check the server's config version against the locally cached one and, if the
 /// server reports a newer version (or there is no cached config at all), re-run
-/// `exchange_keys/` to fetch a fresh config and overwrite the cached file. This
-/// is what makes config changes on the server reach installed clients: bump
-/// `config_version` on the backend and the next connect picks the new config up.
+/// `exchange_keys/` to fetch a fresh config and atomically overwrite the cache.
 pub async fn ensure_config_up_to_date(
-    path: &std::path::Path,
+    path: &Path,
     client_version: f32,
 ) -> Result<(), ConfigError> {
-    // If there is no usable cached config, just fetch a fresh one (stamping the
-    // current server version so we don't re-register on the next connect).
     if load_config(path).is_err() {
         let remote_version = match fetch_config_version().await {
             Ok(v) => v,
-            Err(e) => {
-                println!("Could not fetch a config version ({e}); fetching config anyway");
-                0
-            }
+            Err(_) => 0,
         };
-        let (server, private_key) = get_config_from_server(client_version).await?;
-        let mut server = server;
+        let (mut server, private_key) = get_config_from_server(client_version).await?;
         server.config_version = remote_version;
         let config = Config {
             server,
             private_key,
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         write_config(path, &config)?;
-        println!("Fetched missing config from server");
         return Ok(());
     }
 
-    // Compare the cached version with the server's. Only refetch when the server
-    // is reachable AND reports a version newer than what we have cached. A
-    // transient network failure (fetch_config_version Err) leaves the cache
-    // untouched so we can still connect offline.
+    // Only refetch when the server is reachable AND reports a newer version; a
+    // transient network failure leaves the cache untouched.
     let remote_version = match fetch_config_version().await {
         Ok(v) => v,
-        Err(e) => {
-            println!("Could not check config version (using cached): {e}");
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
 
     if remote_version > cached_config_version(path) {
-        println!(
-            "Server config version {remote_version} is newer than cached {}; refetching",
-            cached_config_version(path)
-        );
-        let (server, private_key) = get_config_from_server(client_version).await?;
-        let mut server = server;
+        let (mut server, private_key) = get_config_from_server(client_version).await?;
         server.config_version = remote_version;
         let config = Config {
             server,
             private_key,
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         write_config(path, &config)?;
-    } else {
-        println!(
-            "Config is up to date (cached version {})",
-            cached_config_version(path)
-        );
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> Config {
+        Config {
+            server: ServerConfig {
+                server_key: "server-pub-key".to_string(),
+                address: "10.0.0.2/32".to_string(),
+                allowed_ips: vec!["10.0.0.0/24".to_string(), "192.0.2.0/24".to_string()],
+                remote_ip: "57.131.34.226".to_string(),
+                endpoint: "127.0.0.1:51820".to_string(),
+                pres_keep_alive: 25,
+                dns: "1.1.1.1".to_string(),
+                wstunnel_remote_port: "443".to_string(),
+                config_version: 10,
+            },
+            private_key: "client-priv-key".to_string(),
+        }
+    }
+
+    #[test]
+    fn write_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "talku-config-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("talkuwg.conf");
+
+        write_config(&path, &sample_config()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded.private_key, "client-priv-key");
+        assert_eq!(loaded.server.server_key, "server-pub-key");
+        assert_eq!(loaded.server.allowed_ips, vec!["10.0.0.0/24", "192.0.2.0/24"]);
+        assert_eq!(loaded.server.config_version, 10);
+
+        delete_config_file(&path).unwrap();
+        // Deleting a missing file is idempotent.
+        delete_config_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "talku-config-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_path = dir.join("real.conf");
+        let link_path = dir.join("talkuwg.conf");
+
+        write_config(&real_path, &sample_config()).unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        assert!(load_config(&link_path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

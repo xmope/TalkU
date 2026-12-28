@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::tokio::Listener as _;
 
+#[cfg(unix)]
+mod auth;
+mod config;
 mod embedded_tunnel;
 use embedded_tunnel::Tunnel;
 
@@ -56,7 +59,7 @@ struct PeerConfig {
 }
 
 fn parse_config(path: &str) -> Result<Config, String> {
-    let content = std::fs::read_to_string(path)
+    let content = config::read_regular_file(std::path::Path::new(path))
         .map_err(|e| format!("Failed to read config '{}': {e}", path))?;
 
     let mut config = Config::default();
@@ -758,12 +761,13 @@ fn socket_description() -> String {
 
 /// Create the platform-local listener. Windows keeps the named pipe and the
 /// Everyone DACL the installer/service has always used; Unix binds a
-/// filesystem socket with mode 0660 so only the owning group can talk to it.
+/// filesystem socket with mode 0666 and authorizes every caller via kernel
+/// `SO_PEERCRED` + Polkit (`com.p0wer.talku.manage`).
 fn create_socket_listener() -> std::io::Result<interprocess::local_socket::tokio::Listener> {
     #[cfg(unix)]
     {
         use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
-        use interprocess::os::unix::local_socket::ListenerOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
 
         let path = socket_path();
         if let Some(parent) = path.parent() {
@@ -773,30 +777,14 @@ fn create_socket_listener() -> std::io::Result<interprocess::local_socket::tokio
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let bind = || {
-            // Temporarily clear umask so our explicit mode isn't filtered out by the OS
-            #[cfg(unix)]
-            let old_mask = unsafe { libc::umask(0) };
-
+        let bind = || -> std::io::Result<interprocess::local_socket::tokio::Listener> {
             let name = path.as_path().to_fs_name::<GenericFilePath>()?;
-            // `0o660`, not `0660`: Rust parses a leading zero as decimal, so
-            // `0660` would mean decimal 660 (octal 1224) and lock the app out.
-            let result = ListenerOptions::new().name(name).mode(0o660).create_tokio();
-
-            // Restore the old umask
-            #[cfg(unix)]
-            unsafe {
-                libc::umask(old_mask);
-            };
-
-            // Extra safety: explicitly force permissions in case the filesystem/umask interfered
-            #[cfg(unix)]
-            if result.is_ok() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
-            }
-
-            result
+            let listener = ListenerOptions::new().name(name).create_tokio()?;
+            // Set 0666 explicitly without mutating the process-wide umask in a
+            // multi-threaded Tokio runtime. Authorization happens per-connection
+            // via `SO_PEERCRED` + Polkit.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+            Ok(listener)
         };
 
         match bind() {
@@ -983,15 +971,22 @@ async fn run_socket_server(
 /// Serves a single persistent connection: loops reading newline-terminated
 /// commands, dispatching each against the shared `Daemon`, and writing back a
 /// newline-terminated reply for each, until the client disconnects. Protocol:
-/// `ping` -> `pong`, else `up`/`down`/`status` -> `ok`/`error ...`. This keeps
-/// the connection open (websocket-style) so one client can issue many commands
-/// without reconnecting.
+/// `ping` -> `pong`, else `up [client-version]`/`down`/`status`/`delete-config`/
+/// `unreachable` -> `ok`/`error ...`.
 async fn handle_conn(
     daemon: Arc<Mutex<Daemon>>,
     unreachable_busy: Arc<std::sync::atomic::AtomicBool>,
     mut stream: interprocess::local_socket::tokio::Stream,
 ) {
     use tokio::io::AsyncWriteExt;
+
+    #[cfg(unix)]
+    let peer_creds = {
+        use interprocess::local_socket::traits::StreamCommon;
+        stream.peer_creds().ok()
+    };
+    #[cfg(unix)]
+    let mut status_authorized = false;
 
     loop {
         let Some(cmd) = read_command(&mut stream).await else {
@@ -1002,14 +997,74 @@ async fn handle_conn(
         }
         log(&format!("command received: {cmd}"));
 
-        // Liveness probe: answered instantly, before taking the daemon mutex or
-        // api_lock, so the app can detect a running daemon even mid-teardown.
+        // Liveness probe: answered instantly, before auth or taking the daemon
+        // mutex, so the app can detect a running daemon even mid-teardown.
         if cmd == "ping" {
             if let Err(e) = stream.write_all(b"pong\n").await {
                 log(&format!("service: write failed on ping: {e}"));
                 break;
             }
             continue;
+        }
+
+        #[cfg(unix)]
+        {
+            let is_status = cmd == "status";
+            if !(is_status && status_authorized) {
+                if let Err(e) = auth::authorize_peer(peer_creds).await {
+                    log(&format!("auth: denied '{cmd}': {e}"));
+                    let buf = format!("error {e}\n");
+                    if let Err(we) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on auth error: {we}"));
+                        break;
+                    }
+                    continue;
+                }
+                status_authorized = true;
+            }
+        }
+
+        if cmd == "delete-config" {
+            let response = match config::delete_config_file(&default_config_path()) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("error {e}"),
+            };
+            let buf = format!("{response}\n");
+            if let Err(e) = stream.write_all(buf.as_bytes()).await {
+                log(&format!("service: delete-config write failed: {e}"));
+                break;
+            }
+            continue;
+        }
+
+        // `up [client-version]`: when a client version is supplied, ensure the
+        // daemon-owned config cache is up to date BEFORE locking `daemon`.
+        if cmd == "up" || cmd.starts_with("up ") {
+            let version_arg = cmd.split_whitespace().nth(1);
+            if let Some(raw_ver) = version_arg {
+                let parsed = raw_ver
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let Some(client_version) = parsed else {
+                    let buf = format!("error invalid client version: {raw_ver}\n");
+                    if let Err(e) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on bad version: {e}"));
+                        break;
+                    }
+                    continue;
+                };
+                if let Err(e) =
+                    config::ensure_config_up_to_date(&default_config_path(), client_version).await
+                {
+                    let buf = format!("error {e}\n");
+                    if let Err(we) = stream.write_all(buf.as_bytes()).await {
+                        log(&format!("service: write failed on config error: {we}"));
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
 
         // `unreachable <process-name> [seconds]`: listen over the given process
@@ -1074,23 +1129,28 @@ async fn handle_conn(
                 Err(p) => p.into_inner(),
             };
             let cmd_ref = cmd.as_str();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd_ref {
-                "up" => match daemon.up() {
-                    Ok(()) => "ok".to_string(),
-                    Err(e) => format!("error {e}"),
-                },
-                "down" => match daemon.down() {
-                    Ok(()) => "ok".to_string(),
-                    Err(e) => format!("error {e}"),
-                },
-                "status" => {
-                    let _guard = match daemon.api_lock.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    status_line().unwrap_or_else(|e| format!("error {e}"))
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if cmd_ref == "up" || cmd_ref.starts_with("up ") {
+                    match daemon.up() {
+                        Ok(()) => "ok".to_string(),
+                        Err(e) => format!("error {e}"),
+                    }
+                } else {
+                    match cmd_ref {
+                        "down" => match daemon.down() {
+                            Ok(()) => "ok".to_string(),
+                            Err(e) => format!("error {e}"),
+                        },
+                        "status" => {
+                            let _guard = match daemon.api_lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            status_line().unwrap_or_else(|e| format!("error {e}"))
+                        }
+                        other => format!("error unknown command: {other}"),
+                    }
                 }
-                other => format!("error unknown command: {other}"),
             })) {
                 Ok(resp) => resp,
                 Err(_) => "error internal".to_string(),

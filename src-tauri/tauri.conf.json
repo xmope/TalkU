@@ -18,7 +18,11 @@
         "shadow": true,
         "resizable": false,
         "width": 450,
-        "height": 400
+        "height": 400,
+        "minWidth": 450,
+        "minHeight": 400,
+        "maxWidth": 450,
+        "maxHeight": 400
       }
     ],
     "security": {
@@ -37,7 +41,8 @@
         "files": {
           "/opt/talku/talku-cli": "binaries/talku-cli-x86_64-unknown-linux-gnu",
           "/lib/systemd/system/talku-cli.service": "../linux/talku-cli.service",
-          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf"
+          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf",
+          "/usr/share/polkit-1/actions/com.p0wer.talku.policy": "../linux/com.p0wer.talku.policy"
         },
         "postInstallScript": "../linux/postinst.sh",
         "preRemoveScript": "../linux/prerm.sh",
@@ -47,7 +52,8 @@
         "files": {
           "/opt/talku/talku-cli": "binaries/talku-cli-x86_64-unknown-linux-gnu",
           "/usr/lib/systemd/system/talku-cli.service": "../linux/talku-cli.service",
-          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf"
+          "/etc/NetworkManager/conf.d/99-talku-unmanaged.conf": "../linux/99-talku-unmanaged.conf",
+          "/usr/share/polkit-1/actions/com.p0wer.talku.policy": "../linux/com.p0wer.talku.policy"
         },
         "postInstallScript": "../linux/postinst.sh",
         "preRemoveScript": "../linux/prerm.sh",

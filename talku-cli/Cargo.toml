@@ -24,6 +24,9 @@ libc = "0.2.191"
 # same config the standalone CLI would have parsed.
 wstunnel = { git = "https://github.com/erebe/wstunnel", rev = "08ef8b9e682c34c5a588448bacc4dcccfb8c40e8", default-features = false, features = ["clap", "ring"] }
 
+[target.'cfg(unix)'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
 widestring = "1"

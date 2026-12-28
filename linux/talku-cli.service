@@ -14,14 +14,31 @@ ExecStopPost=-/opt/talku/talku-cli down
 Restart=on-failure
 RestartSec=2s
 
-# The daemon runs as root (it configures the WireGuard interface) with the
-# `talku` group so the desktop app, whose user is a member, can reach the
-# control socket in /run/talku and read/write the cached config in /var/lib/talku.
-Group=talku
+# The daemon runs as root (it configures the WireGuard interface and owns
+# /var/lib/talku/talkuwg.conf). The control socket in /run/talku is mode 0666;
+# access is authorized per-connection via SO_PEERCRED + Polkit
+# (com.p0wer.talku.manage), falling back to systemd-logind if Polkit is absent.
 RuntimeDirectory=talku
 RuntimeDirectoryMode=0755
 StateDirectory=talku
-StateDirectoryMode=2770
+StateDirectoryMode=0700
+
+# Sandboxing: restrict filesystem, privileges, and capabilities to what
+# WireGuard, DNS updates, and unreachable socket inspection require.
+# ProtectKernelTunables is intentionally omitted because defguard_wireguard_rs
+# may write /proc/sys/net/ipv4/conf/all/src_valid_mark.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=-/etc/resolv.conf -/etc/resolvconf -/run/resolvconf
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE
 
 StandardOutput=journal
 StandardError=journal

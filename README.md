@@ -31,11 +31,11 @@ TalkU on Linux is two pieces that have to be installed together:
 The daemon needs `wstunnel`, and it must be the exact version TalkU pins: a distro `wstunnel` is often older or patched differently, and a newer one can change CLI flags. The packages therefore ship it **next to the daemon** at `/opt/talku/talku-wstunnel`, which the daemon resolves before ever looking at `PATH`:
 
 ```
-/opt/talku/talku-cli          root:root 0755   daemon, started by systemd
-/opt/talku/talku-wstunnel     root:root 0755   pinned wstunnel client
-/lib/systemd/system/talku-cli.service
-/var/lib/talku/talkuwg.conf   root:talku 0600  cached WireGuard config (shared)
-/var/lib/talku/                root:talku 2770
+/opt/talku/talku-cli                                  root:root 0755  daemon (wstunnel linked in-process)
+/lib/systemd/system/talku-cli.service                 root:root 0644  hardened systemd unit
+/usr/share/polkit-1/actions/com.p0wer.talku.policy    root:root 0644  Polkit policy (active local user)
+/var/lib/talku/                                       root:root 0700  daemon-only state dir
+/var/lib/talku/talkuwg.conf                           root:root 0600  cached WireGuard config (owned by daemon)
 ```
 
 ### Build a package
@@ -51,7 +51,7 @@ bun run tauri build --bundles deb   # or --bundles rpm
 
 `bun run prepare:linux` downloads the pinned `wstunnel` release, verifies it against the release's `checksums.txt`, and stages both binaries under `src-tauri/binaries/` (gitignored). Pass `--wstunnel PATH` to use a local build instead; a system `wstunnel` is only reused when its version matches the pin.
 
-The installer scripts then create the `talku` group and add the installing user to it, so the app can write `/var/lib/talku/talkuwg.conf` and reach `/run/talku/talku-cli.sock`:
+The daemon owns `/var/lib/talku/talkuwg.conf` (`root:root 0600`) and authorizes callers on `/run/talku/talku-cli.sock` via `SO_PEERCRED` + Polkit (`com.p0wer.talku.manage`, falling back to `systemd-logind` if Polkit is not running), so active local desktop users can connect immediately with no group setup or logout:
 
 ```bash
 sudo apt install ./target/release/bundle/deb/TalkU_*.deb
@@ -70,7 +70,6 @@ sudo scripts/install-linux.sh --uninstall  # stop, disable and remove everything
 ```
 
 ### After installing
-* **Log out and back in once.** The `talku` group membership only applies to new sessions (`newgrp talku` works for a single terminal, not for the tray app).
 * Check the daemon with `systemctl status talku-cli` and `journalctl -u talku-cli -f`.
 * The **Launch on startup** toggle writes an XDG autostart entry to `~/.config/autostart/`. GNOME, KDE and XFCE honour it; bare Wayland/X11 window managers (Hyprland, sway, i3) do not — start `talku --autostart` from the compositor config instead.
 

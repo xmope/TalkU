@@ -11,9 +11,11 @@ import ConnectionTimer from "./ConnectionTimer.vue";
 import ErrorBox from "./ErrorBox.vue";
 import { useMessageBox } from "./stores/messageBox";
 import { useAudioCues } from "./stores/audioCues";
+import { initialWindowState } from "./windowState";
 import type { Status } from "./types";
 
-const status = ref<Status>("disconnected");
+const isRestored = initialWindowState.restored;
+const status = ref<Status>(initialWindowState.status);
 
 // Opaque fallback behind the WebGL canvas, so a failed WebGL context never
 // exposes a transparent window frame.
@@ -93,14 +95,10 @@ const suppressContextMenu = (e: MouseEvent) => e.preventDefault();
 onMounted(async () => {
     window.addEventListener("contextmenu", suppressContextMenu);
     loadAudioCues();
-    try {
-        // The window may have been recreated by the tray: restore the status
-        // the previous window last reported instead of assuming disconnected.
-        status.value = await invoke<Status>("get_ui_status");
-    } catch (e) {
-        console.error("failed to restore UI status", e);
-    }
     syncTray(status.value === "connected");
+    if (isRestored && status.value === "connecting") {
+        sliderRef.value?.reconcileConnecting();
+    }
     unlistenConnect = await listen("game-connect", () => {
         sliderRef.value?.autoAction("connect");
     });
@@ -142,7 +140,7 @@ onUnmounted(() => {
                 @confirm="boxConfirm()"
                 @cancel="boxHide()"
             />
-            <div class="socials">
+            <div class="socials" :class="{ 'socials-slide': !isRestored }">
                 <SocialLink
                     image="/discord.png"
                     alt="Discord"
@@ -198,6 +196,9 @@ body {
     bottom: 16px;
     display: flex;
     gap: 12px;
+}
+
+.socials-slide {
     animation: slide-up 0.6s ease-out both;
 }
 

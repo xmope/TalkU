@@ -202,6 +202,7 @@ function init() {
         raf: 0,
     };
 
+    drawFrame(ctx, performance.now(), 1);
     ctx.raf = requestAnimationFrame(frame);
 }
 

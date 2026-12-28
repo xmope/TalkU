@@ -16,15 +16,16 @@ and `.rpm` users get.
 | `/usr/bin/talku` | desktop app |
 | `/opt/talku/talku-cli` | daemon (wstunnel linked in-process) |
 | `/usr/lib/systemd/system/talku-cli.service` | systemd unit |
+| `/usr/share/polkit-1/actions/com.p0wer.talku.policy` | Polkit policy authorizing active local desktop users |
 | `/etc/NetworkManager/conf.d/99-talku-unmanaged.conf` | keeps NetworkManager from managing `wg0` |
 | `/usr/share/applications/TalkU.desktop`, `/usr/share/icons/hicolor/...` | menu entry and icons |
 | `/usr/lib/TalkU/resources/*.wav` | connection audio cues |
 
-`talku-bin.install` creates the `talku` group, `/var/lib/talku` (2770,
-setgid) and adds the installing desktop user to the group — including when it
-is installed from a graphical frontend that does not export `SUDO_USER`. On
-removal it stops and disables the unit. It does not enable the service — Arch
-expects that to be explicit:
+`talku-bin.install` creates `/var/lib/talku` (`0700 root:root`, migrating any
+legacy config) so only the root daemon reads or writes `talkuwg.conf`. Access to
+the daemon's control socket is authorized per-connection via `SO_PEERCRED` and
+Polkit (no group or logout needed). On removal it stops and disables the unit.
+It does not enable the service — Arch expects that to be explicit:
 
 ```sh
 systemctl enable --now talku-cli

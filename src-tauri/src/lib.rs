@@ -1,5 +1,4 @@
 mod audio;
-mod config;
 mod settings;
 
 use audio::{play_audio, stop_audio, AudioPlayer};
@@ -14,7 +13,7 @@ use tauri::{
 
 /// Connection status shown by the UI. Kept in managed state so a window
 /// recreated from the tray can restore the same status on mount.
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum UiStatus {
     Disconnected,
@@ -28,7 +27,45 @@ impl Default for UiStatus {
     }
 }
 
-type SharedUiStatus = std::sync::Arc<std::sync::Mutex<UiStatus>>;
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiState {
+    status: UiStatus,
+    connected_since_ms: Option<u64>,
+    connected_users: Option<i32>,
+}
+
+impl UiState {
+    fn set_status(&mut self, status: UiStatus, now_ms: u64) {
+        if status == UiStatus::Connected {
+            if self.status != UiStatus::Connected {
+                self.connected_since_ms = Some(now_ms);
+            }
+        } else {
+            self.connected_since_ms = None;
+        }
+        self.status = status;
+    }
+}
+
+type SharedUiState = std::sync::Arc<std::sync::Mutex<UiState>>;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowBootstrap {
+    restored: bool,
+    status: UiStatus,
+    connected_since_ms: Option<u64>,
+    connected_users: Option<i32>,
+    app_version: String,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Path of a file that ships next to the installed app binaries (Windows
 /// install layout). Only meaningful on Windows, where helper binaries live
@@ -42,24 +79,6 @@ fn helper_path(file_name: &str) -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "Current exe has no parent directory".to_string())?
         .join(file_name);
     Ok(path)
-}
-
-/// Path to the cached WireGuard config shared with the daemon. Windows keeps it
-/// next to the installed binaries; on Unix the daemon runs as root and the app
-/// as the desktop user, so it lives in root-owned shared state. `TALKU_CONFIG`
-/// overrides the default for development and must match talku-cli's resolver.
-fn vpn_config_path() -> Result<std::path::PathBuf, String> {
-    if let Some(path) = std::env::var_os("TALKU_CONFIG") {
-        return Ok(std::path::PathBuf::from(path));
-    }
-    #[cfg(unix)]
-    {
-        Ok(std::path::PathBuf::from("/var/lib/talku/talkuwg.conf"))
-    }
-    #[cfg(windows)]
-    {
-        helper_path("talkuwg.conf")
-    }
 }
 
 #[cfg(windows)]
@@ -188,8 +207,7 @@ async fn open_pipe() -> Result<interprocess::local_socket::tokio::Stream, String
             (true, ErrorKind::NotFound) => format!(
                 "TalkU's background service is not running (no socket at {display}).\n\n\
                  Start it with:\n  sudo systemctl enable --now talku-cli\n\n\
-                 If it is already running, check:\n  systemctl status talku-cli\n  journalctl -u talku-cli -e\n\n\
-                 After a fresh install, log out and back in so your user is in the 'talku' group, then retry."
+                 If it is already running, check:\n  systemctl status talku-cli\n  journalctl -u talku-cli -e"
             ),
             (true, ErrorKind::ConnectionRefused) => format!(
                 "TalkU's background service is not accepting connections at {display}.\n\n\
@@ -197,12 +215,10 @@ async fn open_pipe() -> Result<interprocess::local_socket::tokio::Stream, String
                  If that fails, check:\n  systemctl status talku-cli\n  journalctl -u talku-cli -e"
             ),
             (true, ErrorKind::PermissionDenied) => format!(
-                "Permission denied connecting to {display}. Your user is not in the 'talku' group.\n\n\
-                 The group is created when TalkU is installed, but a desktop session that\n\
-                 was already running keeps its old group list until you log out.\n\n\
-                 If logging out and back in does not fix it, add yourself, then log in again:\n  \
-                 sudo usermod -aG talku \"$USER\"\n\n\
-                 Verify in the new session:\n  id -nG | tr ' ' '\\n' | grep -x talku"
+                "Permission denied connecting to {display}.\n\n\
+                 TalkU's background service may need to be restarted after an upgrade:\n  \
+                 sudo systemctl restart talku-cli\n\n\
+                 If that fails, check:\n  systemctl status talku-cli\n  journalctl -u talku-cli -e"
             ),
             _ => format!("Failed to connect to {display}: {e}"),
         }
@@ -370,6 +386,11 @@ async fn send_command(cmd: &str) -> Result<String, String> {
     send_command_impl(cmd).await
 }
 
+async fn send_command_timeout(cmd: &str, timeout_ms: u64) -> Result<String, String> {
+    ensure_daemon().await?;
+    send_command_impl_timeout(cmd, timeout_ms).await
+}
+
 /// Send a command over the persistent connection, waiting up to `timeout_ms`
 /// for the reply.
 async fn send_command_impl_timeout(cmd: &str, timeout_ms: u64) -> Result<String, String> {
@@ -438,12 +459,15 @@ async fn read_status_line() -> Result<String, String> {
     Ok(line)
 }
 
-async fn connect_vpn() -> Result<(), String> {
-    let response = send_command("up").await?;
-    if response.starts_with("error") {
-        return Err(response);
-    }
-    Ok(())
+fn daemon_error(response: &str) -> Option<String> {
+    response.strip_prefix("error").map(|rest| {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            response.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    })
 }
 
 #[tauri::command]
@@ -454,51 +478,47 @@ async fn get_vpn_status() -> Result<String, String> {
 /// Status last reported by the frontend. A recreated window reads this on mount
 /// instead of assuming it is disconnected.
 #[tauri::command]
-fn get_ui_status(state: tauri::State<'_, SharedUiStatus>) -> Result<UiStatus, String> {
-    state.lock().map(|s| *s).map_err(|e| e.to_string())
+fn get_ui_status(state: tauri::State<'_, SharedUiState>) -> Result<UiStatus, String> {
+    state.lock().map(|s| s.status).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_ui_status(status: UiStatus, state: tauri::State<'_, SharedUiStatus>) -> Result<(), String> {
+fn set_ui_status(status: UiStatus, state: tauri::State<'_, SharedUiState>) -> Result<(), String> {
     let mut current = state.lock().map_err(|e| e.to_string())?;
-    *current = status;
+    current.set_status(status, now_epoch_ms());
     Ok(())
 }
 
 #[tauri::command]
 async fn disconnect_vpn() -> Result<(), String> {
     let response = send_command("down").await?;
-    if response.starts_with("error") {
-        return Err(response);
+    if let Some(err) = daemon_error(&response) {
+        return Err(err);
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn check_config_and_connect(app: tauri::AppHandle) -> Result<(), String> {
-    let config_path = vpn_config_path()?;
     let version = &app.package_info().version;
-    let client_version = config::client_version(version.major, version.minor);
-
-    // Compare the locally cached config version with the server's and, if the
-    // server has a newer config, refetch it before connecting.
-    config::ensure_config_up_to_date(&config_path, client_version)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let _ = connect_vpn().await;
-
+    let cmd = format!("up {}.{}", version.major, version.minor);
+    let response = send_command_timeout(&cmd, 30_000).await?;
+    if let Some(err) = daemon_error(&response) {
+        return Err(err);
+    }
     Ok(())
 }
 
-/// Delete the cached `talkuwg.conf` config file. Called by the UI when several
-/// successive connection attempts failed, on the theory that the cached config
-/// is stale. The next connect then fetches a brand-new config from the server
-/// (the `ensure_config_up_to_date` "missing config" path).
+/// Ask the daemon to delete its cached `talkuwg.conf` config file. Called by
+/// the UI when successive connection attempts fail so the next `up` fetches a
+/// fresh config from the server.
 #[tauri::command]
-fn delete_config() -> Result<(), String> {
-    let config_path = vpn_config_path()?;
-    config::delete_config_file(&config_path).map_err(|e| e.to_string())
+async fn delete_config() -> Result<(), String> {
+    let response = send_command("delete-config").await?;
+    if let Some(err) = daemon_error(&response) {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -623,7 +643,9 @@ struct ConnectedUsersResponse {
 }
 
 #[tauri::command]
-async fn get_connected_users_count() -> Result<i32, String> {
+async fn get_connected_users_count(
+    state: tauri::State<'_, SharedUiState>,
+) -> Result<i32, String> {
     let url = format!("{}connected_users/", API_URL);
     let response = reqwest::get(&url)
         .await
@@ -633,6 +655,10 @@ async fn get_connected_users_count() -> Result<i32, String> {
         .json::<ConnectedUsersResponse>()
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))?;
+
+    if let Ok(mut s) = state.lock() {
+        s.connected_users = Some(body.connected_users);
+    }
 
     Ok(body.connected_users)
 }
@@ -889,6 +915,15 @@ async fn watch_games(app: tauri::AppHandle, settings: SharedSettings) {
     }
 }
 
+const WINDOW_WIDTH: f64 = 450.0;
+const WINDOW_HEIGHT: f64 = 400.0;
+// On Linux/GTK3/Wayland, tao defers `set_resizable(false)` until the first
+// configure event; on tiling compositors (e.g. Niri), GTK3 then locks
+// min/max size to the compositor's initial tiled dimensions. Leaving
+// `resizable(true)` with `min == max` lets GTK3 emit the exact 450x400
+// bounds while still preventing resizing.
+const WINDOW_RESIZABLE: bool = cfg!(target_os = "linux");
+
 /// Show the existing main window, or rebuild it after it was destroyed on
 /// close. Closing (rather than hiding) lets the WebView process exit, so the
 /// tray must be able to bring up a completely new window.
@@ -900,14 +935,38 @@ fn open_main_window(app: &tauri::AppHandle) {
         return;
     }
 
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("TalkU")
-        .decorations(false)
-        .transparent(true)
-        .shadow(true)
-        .resizable(false)
-        .inner_size(450.0, 400.0)
-        .build();
+    let snapshot = app
+        .state::<SharedUiState>()
+        .lock()
+        .ok()
+        .map(|s| *s)
+        .unwrap_or_default();
+    let bootstrap = WindowBootstrap {
+        restored: true,
+        status: snapshot.status,
+        connected_since_ms: snapshot.connected_since_ms,
+        connected_users: snapshot.connected_users,
+        app_version: app.package_info().version.to_string(),
+    };
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("TalkU")
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .resizable(WINDOW_RESIZABLE)
+            .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+            .min_inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+            .max_inner_size(WINDOW_WIDTH, WINDOW_HEIGHT);
+
+    if let Ok(payload) = serde_json::to_string(&bootstrap) {
+        builder = builder.initialization_script(format!(
+            "window.__TALKU_INITIAL_STATE__ = {payload};"
+        ));
+    }
+
+    let _ = builder.build();
 }
 
 /// WebKitGTK keeps a closed WebView's WebProcess in a cache for reuse, which
@@ -963,7 +1022,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(audio_player)
-        .manage(std::sync::Arc::new(std::sync::Mutex::new(UiStatus::default())) as SharedUiStatus)
+        .manage(std::sync::Arc::new(std::sync::Mutex::new(UiState::default())) as SharedUiState)
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(tauri_plugin_log::log::LevelFilter::Info)
@@ -1091,10 +1150,14 @@ pub fn run() {
                         }
                         // Give WebKit a moment to finish dropping the WebView,
                         // then release its cached WebProcess so the tray-only
-                        // state does not keep ~140 MB resident.
-                        tauri::async_runtime::spawn(async {
+                        // state does not keep ~140 MB resident. Guard against
+                        // killing a newly reopened window's WebProcess.
+                        let app_handle = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                            terminate_cached_web_processes();
+                            if app_handle.get_webview_window("main").is_none() {
+                                terminate_cached_web_processes();
+                            }
                         });
                     }
                 }
@@ -1113,10 +1176,63 @@ pub fn run() {
         });
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn ui_state_tracks_connected_since_ms() {
+        let mut state = UiState::default();
+        assert!(state.status == UiStatus::Disconnected);
+        assert_eq!(state.connected_since_ms, None);
+
+        state.set_status(UiStatus::Connecting, 1_000);
+        assert!(state.status == UiStatus::Connecting);
+        assert_eq!(state.connected_since_ms, None);
+
+        state.set_status(UiStatus::Connected, 2_500);
+        assert!(state.status == UiStatus::Connected);
+        assert_eq!(state.connected_since_ms, Some(2_500));
+
+        // Repeated Connected updates preserve the original timestamp.
+        state.set_status(UiStatus::Connected, 9_999);
+        assert!(state.status == UiStatus::Connected);
+        assert_eq!(state.connected_since_ms, Some(2_500));
+
+        state.set_status(UiStatus::Disconnected, 10_000);
+        assert!(state.status == UiStatus::Disconnected);
+        assert_eq!(state.connected_since_ms, None);
+
+        state.set_status(UiStatus::Connected, 12_000);
+        assert_eq!(state.connected_since_ms, Some(12_000));
+
+        state.set_status(UiStatus::Connecting, 13_000);
+        assert_eq!(state.connected_since_ms, None);
+    }
+
+    #[test]
+    fn window_bootstrap_serializes_camel_case() {
+        let bootstrap = WindowBootstrap {
+            restored: true,
+            status: UiStatus::Connected,
+            connected_since_ms: Some(1_700_000_000_000),
+            connected_users: Some(42),
+            app_version: "3.1.0".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&bootstrap).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "restored": true,
+                "status": "connected",
+                "connectedSinceMs": 1_700_000_000_000u64,
+                "connectedUsers": 42,
+                "appVersion": "3.1.0"
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn autostart_entry_gets_icon_key() {
         // Exact shape auto-launch 0.6.0 writes for the TalkU entry, including

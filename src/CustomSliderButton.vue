@@ -3,7 +3,10 @@ import { ref, computed, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { info } from "@tauri-apps/plugin-log";
 import { Mic, MicOff, Loader } from "lucide-vue-next";
+import { initialWindowState } from "./windowState";
 import type { Status } from "./types";
+
+const isRestored = initialWindowState.restored;
 
 const props = defineProps<{
     status: Status;
@@ -161,7 +164,20 @@ async function autoAction(action: "connect" | "disconnect") {
     else await connect();
 }
 
-defineExpose({ retryLastAction, autoAction });
+async function reconcileConnecting() {
+    if (busy || props.status !== "connecting") return;
+    busy = true;
+    try {
+        const result = await pollUntilConnected();
+        emit("update:status", result);
+    } catch {
+        emit("update:status", await reconcileStatus());
+    } finally {
+        busy = false;
+    }
+}
+
+defineExpose({ retryLastAction, autoAction, reconcileConnecting });
 
 async function pollUntilConnected(): Promise<Status> {
     const deadline = Date.now() + 5000;
@@ -183,7 +199,8 @@ async function pollUntilConnected(): Promise<Status> {
 
 <template>
     <main
-        class="absolute inset-x-0 flex flex-col items-center gap-20 pointer-events-none status-slide"
+        class="absolute inset-x-0 flex flex-col items-center gap-20 pointer-events-none"
+        :class="{ 'status-slide': !isRestored }"
         style="top: 25vh"
     >
         <div v-if="shockwave" class="shockwave" aria-hidden="true"></div>

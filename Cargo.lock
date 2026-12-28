@@ -5933,7 +5933,6 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 name = "talku"
 version = "0.1.0"
 dependencies = [
- "defguard_wireguard_rs",
  "dirs 6.0.0",
  "elevated-command",
  "interprocess",
@@ -5973,6 +5972,7 @@ dependencies = [
  "widestring 1.2.1",
  "windows-service",
  "wstunnel",
+ "zbus",
 ]
 
 [[package]]
@@ -6460,6 +6460,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -7853,6 +7854,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

@@ -11,6 +11,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 DAEMON_DIR=/opt/talku
 UNIT_PATH=/etc/systemd/system/talku-cli.service
+POLICY_PATH=/usr/share/polkit-1/actions/com.p0wer.talku.policy
 SERVICE=talku-cli.service
 
 MODE=install
@@ -26,8 +27,8 @@ usage: sudo scripts/install-linux.sh [options]
   --uninstall       stop the service and remove the installed files
   -h, --help        show this help
 
-The installing user (SUDO_USER) is added to the 'talku' group so the desktop
-app can talk to the root daemon.
+Access is authorized per-connection via SO_PEERCRED + Polkit
+(com.p0wer.talku.policy), so no group setup or logout is required.
 EOF
 }
 
@@ -68,6 +69,7 @@ if [ "$MODE" = uninstall ]; then
     echo "==> stopping and removing TalkU"
     sh "$ROOT/linux/prerm.sh"
     rm -f "$UNIT_PATH"
+    rm -f "$POLICY_PATH"
     rm -f /etc/NetworkManager/conf.d/99-talku-unmanaged.conf
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload NetworkManager 2>/dev/null || true
@@ -91,6 +93,7 @@ echo "==> installing into $DAEMON_DIR"
 install -d -m 0755 -o root -g root "$DAEMON_DIR"
 install -m 0755 -o root -g root "$DAEMON_SRC" "$DAEMON_DIR/talku-cli"
 install -Dm 0644 -o root -g root "$ROOT/linux/talku-cli.service" "$UNIT_PATH"
+install -Dm 0644 -o root -g root "$ROOT/linux/com.p0wer.talku.policy" "$POLICY_PATH"
 
 # 2b. Keep NetworkManager from assuming wg0. Otherwise NM turns the interface
 #     into a VPN connection and GNOME alerts "Activation of network connection
@@ -100,14 +103,14 @@ if [ -d /etc/NetworkManager/conf.d ]; then
         /etc/NetworkManager/conf.d/99-talku-unmanaged.conf
 fi
 
-# 3. Group, state dir, systemd registration — shared with the package scripts.
+# 3. State dir, systemd registration, NetworkManager reload — shared with the package scripts.
 sh "$ROOT/linux/postinst.sh"
 
 echo
 echo "installed:"
 echo "  $DAEMON_DIR/talku-cli"
 echo "  $UNIT_PATH"
+echo "  $POLICY_PATH"
 systemctl --no-pager --lines=0 status "$SERVICE" 2>/dev/null || true
 echo
-echo "If this is your first install, log out and back in so the 'talku' group"
-echo "membership applies to your session; then launch TalkU."
+echo "Ready — launch TalkU immediately (no logout required)."

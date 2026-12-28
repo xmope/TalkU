@@ -1,5 +1,22 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "title": "TalkU",
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "resizable": true,
+        "width": 450,
+        "height": 400,
+        "minWidth": 450,
+        "minHeight": 400,
+        "maxWidth": 450,
+        "maxHeight": 400
+      }
+    ]
+  },
   "bundle": {
     "targets": ["deb", "rpm", "appimage"],
     "homepage": "https://github.com/JustYousefSameh/TalkU",

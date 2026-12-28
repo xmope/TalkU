@@ -7,13 +7,19 @@ import { info } from "@tauri-apps/plugin-log";
 import SettingsMenu from "./SettingsMenu.vue";
 import MonitorMenu from "./MonitorMenu.vue";
 import { useUnreachableScan } from "./composables/useUnreachableScan";
+import { initialWindowState } from "./windowState";
 
+const isRestored = initialWindowState.restored;
 const settingsOpen = ref(false);
 const monitorOpen = ref(false);
 const appbarRef = ref<HTMLDivElement | null>(null);
 // Read from tauri.conf.json so the label can't drift from the real version.
 // Shown like our release tags: 3.0.0 -> V3.0, 3.0.1 -> V3.0.1.
-const version = ref("");
+const version = ref(
+    initialWindowState.appVersion
+        ? initialWindowState.appVersion.replace(/\.0$/, "")
+        : "",
+);
 
 const { scanning, start: startScan, dispose } = useUnreachableScan();
 
@@ -46,7 +52,9 @@ function onDocumentClick(e: MouseEvent) {
 
 onMounted(async () => {
     document.addEventListener("click", onDocumentClick);
-    version.value = (await getVersion()).replace(/\.0$/, "");
+    if (!version.value) {
+        version.value = (await getVersion()).replace(/\.0$/, "");
+    }
 });
 onUnmounted(() => {
     document.removeEventListener("click", onDocumentClick);
@@ -57,7 +65,8 @@ onUnmounted(() => {
 <template>
     <main ref="appbarRef" class="appbar-root">
         <div
-            class="flex flex-row justify-between items-center w-full pt-2 pl-3 pr-4 appbar-slide"
+            class="flex flex-row justify-between items-center w-full pt-2 pl-3 pr-4"
+            :class="{ 'appbar-slide': !isRestored }"
         >
             <div class="flex-1">
                 <span class="app-title text-gray-300 pr-1 text-sm">TalkU</span>
