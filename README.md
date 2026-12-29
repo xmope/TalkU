@@ -23,7 +23,7 @@ TalkU now works on both **Windows** and **Linux**, so you can enjoy smooth voice
 
 ### Windows
 1. Download the latest version [here](https://github.com/JustYousefSameh/TalkU/releases/latest/download/TalkU.exe).
-2. Extract the file and run the installer.
+2. Run the installer.
 3. Connect and just enjoy your game!
 
 ### Linux
@@ -33,7 +33,7 @@ TalkU works on Linux too! Getting started is easy:
    - **`.deb`** for Ubuntu, Debian, and similar systems
    - **`.rpm`** for Fedora and similar systems
    - **`.pkg.tar.zst`** for Arch Linux
-3. Open the downloaded file to install it like any other app.
+3. Install it through your package manager.
 4. Open TalkU, connect, and enjoy your game!
 
 ## Supported Games
@@ -48,15 +48,7 @@ TalkU integrates smoothly with games utilizing Vivox and other major voice engin
 - Valorant
 - Overwatch 2
 - League Of Legends
-- Foxhole
-- Ready or Not
-- The Hunt: Showdown
-- The Cycle: Frontier
-- PUBG (Steam)
-- Hell Let Loose
-- Paladins
-- Smite
-- The Outlast Trials
+- ...and many more! [View the full list of Vivox-supported games here](https://en.wikipedia.org/wiki/Vivox#Integrations).
 
 ## Community & Support
 Having trouble connecting or want to request a new game? Come hang out with us!
