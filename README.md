@@ -20,11 +20,21 @@ TalkU now works on both **Windows** and **Linux**, so you can enjoy smooth voice
 *(Note: v3.0 is a complete rewrite from JavaFX to Tauri, delivering massive performance and UI improvements!)*
 
 ## Download & Installation
+
+### Windows
 1. Download the latest version [here](https://github.com/JustYousefSameh/TalkU/releases/latest/download/TalkU.exe).
 2. Extract the file and run the installer.
 3. Connect and just enjoy your game!
 
-**Using Linux?** You're in luck — TalkU supports Linux now too! Just head over to our [latest releases page](https://github.com/JustYousefSameh/TalkU/releases/latest), grab the download for your Linux system, and install it like any other app. Once it's installed, open TalkU, connect, and enjoy your game!
+### Linux
+TalkU works on Linux too! Getting started is easy:
+1. Head over to our [latest releases page](https://github.com/JustYousefSameh/TalkU/releases/latest).
+2. Download the file that matches your system:
+   - **`.deb`** for Ubuntu, Debian, and similar systems
+   - **`.rpm`** for Fedora and similar systems
+   - **`.pkg.tar.zst`** for Arch Linux
+3. Open the downloaded file to install it like any other app.
+4. Open TalkU, connect, and enjoy your game!
 
 ## Supported Games
 TalkU integrates smoothly with games utilizing Vivox and other major voice engines. [View the full Vivox integration list here](https://en.wikipedia.org/wiki/Vivox#Integrations).
