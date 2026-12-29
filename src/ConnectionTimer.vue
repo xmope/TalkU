@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onUnmounted } from "vue";
+import { initialWindowState } from "./windowState";
 import type { Status } from "./types";
 
 const props = defineProps<{
@@ -8,6 +9,7 @@ const props = defineProps<{
 
 const elapsed = ref(0);
 const show = ref(false);
+const animateDrop = ref(false);
 let startTs: number | null = null;
 let timer: number | undefined;
 let showTimer: number | undefined;
@@ -18,24 +20,39 @@ const SHOCKWAVE_DELAY_MS = 300;
 
 function tick() {
     if (startTs === null) return;
-    elapsed.value = Math.floor((Date.now() - startTs) / 1000);
+    elapsed.value = Math.max(0, Math.floor((Date.now() - startTs) / 1000));
 }
 
 watch(
     () => props.status,
-    (s) => {
+    (s, prev) => {
         if (s === "connected") {
-            startTs = Date.now();
+            const isInitialConnected = prev === undefined;
+            startTs =
+                isInitialConnected &&
+                initialWindowState.connectedSinceMs !== null
+                    ? initialWindowState.connectedSinceMs
+                    : Date.now();
             elapsed.value = 0;
             tick();
             if (timer !== undefined) window.clearInterval(timer);
             timer = window.setInterval(tick, 1000);
-            if (showTimer !== undefined) window.clearTimeout(showTimer);
-            showTimer = window.setTimeout(() => {
+            if (showTimer !== undefined) {
+                window.clearTimeout(showTimer);
+                showTimer = undefined;
+            }
+            if (isInitialConnected) {
+                animateDrop.value = false;
                 show.value = true;
-            }, SHOCKWAVE_DELAY_MS);
+            } else {
+                animateDrop.value = true;
+                showTimer = window.setTimeout(() => {
+                    show.value = true;
+                }, SHOCKWAVE_DELAY_MS);
+            }
         } else {
             show.value = false;
+            animateDrop.value = false;
             startTs = null;
             if (timer !== undefined) {
                 window.clearInterval(timer);
@@ -72,7 +89,8 @@ function format(secs: number): string {
 <template>
     <span
         v-if="status === 'connected' && show"
-        class="timer fixed inset-x-0 text-center timer-drop"
+        class="timer fixed inset-x-0 text-center"
+        :class="{ 'timer-drop': animateDrop }"
         style="top: calc(25vh + 208px)"
         >{{ format(elapsed) }}</span
     >

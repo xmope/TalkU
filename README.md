@@ -15,12 +15,16 @@ https://github.com/user-attachments/assets/1401e5cb-6466-4fb1-9a55-839758931f03
 ## About TalkU
 TalkU is designed to bypass VOIP restrictions without ruining your in-game ping. It uses [WireGuard](https://www.wireguard.com/) and [wstunnel](https://github.com/erebe/wstunnel) for stealthy obfuscation. **Because it only routes VOIP connections, your actual gameplay traffic remains untouched, ensuring zero ping spikes.**
 
+TalkU now works on both **Windows** and **Linux**, so you can enjoy smooth voice chat no matter which platform you play on!
+
 *(Note: v3.0 is a complete rewrite from JavaFX to Tauri, delivering massive performance and UI improvements!)*
 
 ## Download & Installation
 1. Download the latest version [here](https://github.com/JustYousefSameh/TalkU/releases/latest/download/TalkU.exe).
 2. Extract the file and run the installer.
 3. Connect and just enjoy your game!
+
+**Using Linux?** You're in luck — TalkU supports Linux now too! Just head over to our [latest releases page](https://github.com/JustYousefSameh/TalkU/releases/latest), grab the download for your Linux system, and install it like any other app. Once it's installed, open TalkU, connect, and enjoy your game!
 
 > **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

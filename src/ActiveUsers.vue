@@ -2,13 +2,15 @@
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import NumberFlow from "@number-flow/vue";
+import { initialWindowState } from "./windowState";
 import type { Status } from "./types";
 
 const props = defineProps<{
     status: Status;
 }>();
 
-const baseCount = ref<number>(0);
+const isRestored = initialWindowState.restored;
+const baseCount = ref<number>(initialWindowState.connectedUsers ?? 0);
 const fakeBonus = ref<number>(0);
 const shown = computed(() => baseCount.value + fakeBonus.value);
 
@@ -58,7 +60,8 @@ onUnmounted(() => {
 
 <template>
     <main
-        class="flex flex-row fixed bottom-0 right-0 gap-1 justify-center items-center p-4 users-slide"
+        class="flex flex-row fixed bottom-0 right-0 gap-1 justify-center items-center p-4"
+        :class="{ 'users-slide': !isRestored }"
     >
         <div class="dot"></div>
         <span class="text-gray-400 text-xs overflow-hidden leading-none">

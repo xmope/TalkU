@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch, withDefaults } from "vue";
+import { computed, ref, watch, onUnmounted, withDefaults } from "vue";
+import { Copy, Check } from "lucide-vue-next";
 
 const props = withDefaults(
     defineProps<{
@@ -27,16 +28,52 @@ const emit = defineEmits<{
 
 const icon = computed(() => (props.variant === "success" ? "✓" : "!"));
 const isError = computed(() => props.variant === "error");
+const copied = ref(false);
+let copyTimer: number | undefined;
+
+async function copyError() {
+    try {
+        await navigator.clipboard.writeText(props.message);
+        copied.value = true;
+        if (copyTimer !== undefined) window.clearTimeout(copyTimer);
+        copyTimer = window.setTimeout(() => {
+            copied.value = false;
+            copyTimer = undefined;
+        }, 1500);
+    } catch {
+        // Clipboard unavailable; ignore quietly.
+    }
+}
 
 // Own the show/hide internally so the leave transition can play before the
 // overlay unmounts (it must stay in the DOM long enough to animate out).
 const visible = ref(props.open);
+
+function onKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape" && visible.value) {
+        e.preventDefault();
+        emit("cancel");
+    }
+}
+
 watch(
     () => props.open,
     (o) => {
         visible.value = o;
+        copied.value = false;
+        if (o) {
+            window.addEventListener("keydown", onKeydown);
+        } else {
+            window.removeEventListener("keydown", onKeydown);
+        }
     },
+    { immediate: true },
 );
+
+onUnmounted(() => {
+    window.removeEventListener("keydown", onKeydown);
+    if (copyTimer !== undefined) window.clearTimeout(copyTimer);
+});
 </script>
 
 <template>
@@ -57,6 +94,16 @@ watch(
                     </div>
                     <p v-if="title" class="popup-title">{{ title }}</p>
                     <p class="popup-message">{{ message }}</p>
+                    <button
+                        v-if="isError"
+                        type="button"
+                        class="btn-copy"
+                        @click="copyError"
+                    >
+                        <Check v-if="copied" class="h-3.5 w-3.5" />
+                        <Copy v-else class="h-3.5 w-3.5" />
+                        <span>{{ copied ? "Copied" : "Copy error" }}</span>
+                    </button>
                     <div class="popup-actions">
                         <button
                             v-if="showCancel"
@@ -88,7 +135,7 @@ watch(
     align-items: center;
     justify-content: center;
     background: rgba(0, 0, 0, 0.55);
-    border-radius: 16px;
+    border-radius: 12px;
     z-index: 2000;
 }
 
@@ -155,6 +202,30 @@ watch(
     display: flex;
     gap: 12px;
     width: 100%;
+}
+
+.btn-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.05);
+    color: #b5b5be;
+    font-family: "Roboto", sans-serif;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition:
+        background 0.15s ease,
+        color 0.15s ease,
+        border-color 0.15s ease;
+}
+
+.btn-copy:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f4f4f8;
+    border-color: rgba(255, 255, 255, 0.2);
 }
 
 .btn {

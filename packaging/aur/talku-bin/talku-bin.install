@@ -1,0 +1,47 @@
+# Hooks for talku-bin. Run as root by pacman; they mirror what the .deb/.rpm
+# maintainer scripts do, minus the auto-enable (Arch expects services to be
+# enabled explicitly).
+
+post_install() {
+  # Daemon-owned state directory: only root (talku-cli) reads or writes the
+  # cached WireGuard config. Unprivileged desktop users never touch it directly.
+  install -d -m 0700 -o root -g root /var/lib/talku
+
+  # Migrate any legacy config left by older group-shared installs. Drop
+  # symlinks rather than chowning whatever they point to.
+  if [ -L /var/lib/talku/talkuwg.conf ]; then
+    rm -f -- /var/lib/talku/talkuwg.conf
+  elif [ -f /var/lib/talku/talkuwg.conf ]; then
+    chown root:root /var/lib/talku/talkuwg.conf
+    chmod 0600 /var/lib/talku/talkuwg.conf
+  fi
+
+  systemctl daemon-reload 2>/dev/null || true
+
+  if ! systemctl is-enabled --quiet talku-cli.service 2>/dev/null; then
+    echo ">>> Start the daemon with: systemctl enable --now talku-cli"
+  fi
+
+  # NetworkManager must not assume wg0 (see 99-talku-unmanaged.conf); reload
+  # rather than restart so active connections are not interrupted.
+  if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+    systemctl reload NetworkManager 2>/dev/null || true
+  fi
+}
+
+post_upgrade() {
+  post_install "$@"
+  # Restart the daemon only if it was running, so a disabled service stays
+  # disabled and a stopped one stays stopped.
+  systemctl try-restart talku-cli.service 2>/dev/null || true
+}
+
+pre_remove() {
+  systemctl stop talku-cli.service 2>/dev/null || true
+  systemctl disable talku-cli.service 2>/dev/null || true
+}
+
+post_remove() {
+  systemctl daemon-reload 2>/dev/null || true
+  # /var/lib/talku (cached config) is intentionally kept across reinstalls.
+}
