@@ -12,7 +12,7 @@ pkgver=3.1.0
 pkgrel=1
 pkgdesc='Split-tunneling VPN that fixes in-game voice chat and lobby issues'
 arch=('x86_64')
-url='https://github.com/JustYousefSameh/TalkU'
+url='https://github.com/xmope/TalkU'
 license=('custom')
 depends=(
   'webkit2gtk-4.1'
@@ -22,12 +22,14 @@ depends=(
   'brotli'
   'zstd'
   'ca-certificates'
+  'systemd'
+  'alsa-lib'
 )
 provides=('talku')
 conflicts=('talku' 'talku-git')
 options=('!debug')
 install="$pkgname.install"
-source=("https://github.com/JustYousefSameh/TalkU/releases/download/v${pkgver}/TalkU_${pkgver}_amd64.deb")
+source=("https://github.com/xmope/TalkU/releases/download/v${pkgver}/TalkU_${pkgver}_amd64.deb")
 sha256sums=('SKIP') # replaced by updpkgsums once the release asset is published
 
 package() {
