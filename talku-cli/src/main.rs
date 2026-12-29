@@ -592,6 +592,8 @@ impl Daemon {
             let lock = self.api_lock.clone();
             self.teardown = Some(std::thread::spawn(move || {
                 let _guard = lock.lock();
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut wgapi = wgapi;
                 let _ = wgapi.remove_interface();
                 log("down: teardown thread done");
             }));
