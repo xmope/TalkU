@@ -26,8 +26,6 @@ TalkU now works on both **Windows** and **Linux**, so you can enjoy smooth voice
 
 **Using Linux?** You're in luck — TalkU supports Linux now too! Just head over to our [latest releases page](https://github.com/JustYousefSameh/TalkU/releases/latest), grab the download for your Linux system, and install it like any other app. Once it's installed, open TalkU, connect, and enjoy your game!
 
-> **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
 ## Supported Games
 TalkU integrates smoothly with games utilizing Vivox and other major voice engines. [View the full Vivox integration list here](https://en.wikipedia.org/wiki/Vivox#Integrations).
 
@@ -57,4 +55,3 @@ Having trouble connecting or want to request a new game? Come hang out with us!
 ## Credits & Special Thanks
 - Special Thanks to **Axi** — we took heavy inspiration from his scripts. Join his [Discord community here](https://discord.gg/ugFHJUypUS).
 - Built with [Tauri](https://tauri.app/).
-- Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
