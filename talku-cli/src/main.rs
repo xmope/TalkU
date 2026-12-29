@@ -16,6 +16,7 @@ use defguard_wireguard_rs::{
     key::Key, net::IpAddrMask, peer::Peer, InterfaceConfiguration, WGApi, WireguardInterfaceApi,
 };
 
+#[cfg(windows)]
 const DEFAULT_CONFIG: &str = "talkuwg.conf";
 
 /// Local UDP port that the wstunnel client tunnel endpoint binds once its
@@ -279,13 +280,17 @@ fn tunnel_target(cfg: &Config) -> (&str, &str) {
 /// endpoint is listening. A throwaway UDP socket cannot bind a port that is
 /// already in use, so `bind` succeeding means the port is still free and a
 /// `bind` failure means wstunnel owns it (or the tunnel is being established).
-fn wait_for_udp_port(port: u16, timeout: Duration) -> Result<(), String> {
+/// Aborts immediately if `tunnel` exits early instead of waiting for `timeout`.
+fn wait_for_udp_port(port: u16, timeout: Duration, tunnel: &Tunnel) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if tunnel.is_finished() {
+            return Err("tunnel client exited before binding local port".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     Err(format!(
         "no process bound 127.0.0.1:{port} within {}s",
@@ -415,8 +420,8 @@ impl Daemon {
                         log(&msg);
                         msg
                     })?;
+                    wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20), &new_tunnel)?;
                     self.tunnel = Some(new_tunnel);
-                    wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20))?;
                     log("up: tunnel restarted");
                 }
             }
@@ -508,7 +513,12 @@ impl Daemon {
 
         // Block until wstunnel binds TUNNEL_PORT. If it times out (or the tunnel
         // thread aborted early), roll back both the tunnel and interface cleanly.
-        if let Err(e) = wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20)) {
+        let tunnel_wait = self
+            .tunnel
+            .as_ref()
+            .ok_or_else(|| "tunnel handle missing".to_string())
+            .and_then(|t| wait_for_udp_port(TUNNEL_PORT, Duration::from_secs(20), t));
+        if let Err(e) = tunnel_wait {
             log(&format!(
                 "up: tunnel port {TUNNEL_PORT} not ready after {:?}: {e}",
                 start.elapsed()
@@ -582,7 +592,6 @@ impl Daemon {
             let lock = self.api_lock.clone();
             self.teardown = Some(std::thread::spawn(move || {
                 let _guard = lock.lock();
-                let mut wgapi = wgapi;
                 let _ = wgapi.remove_interface();
                 log("down: teardown thread done");
             }));
@@ -603,6 +612,33 @@ impl Daemon {
         log(&format!("down: done in {:?}", start.elapsed()));
         Ok(())
     }
+    fn status_line(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let Some(wgapi) = &self.wgapi else {
+            return Ok("not_connected".to_string());
+        };
+        if self.tunnel.as_ref().is_some_and(|t| t.is_finished()) {
+            return Ok("not_connected".to_string());
+        }
+        let host = wgapi.read_interface_data()?;
+        Ok(format_handshake_status(&host))
+    }
+}
+
+fn format_handshake_status(host: &defguard_wireguard_rs::host::Host) -> String {
+    let now = std::time::SystemTime::now();
+    let mut recent_secs: Option<u64> = None;
+    for peer in host.peers.values() {
+        if let Some(t) = peer.last_handshake {
+            if let Ok(d) = now.duration_since(t) {
+                recent_secs = Some(d.as_secs());
+            }
+        }
+    }
+
+    match recent_secs {
+        Some(secs) if secs < 180 => format!("connected {secs}"),
+        _ => "not_connected".to_string(),
+    }
 }
 
 fn status_line() -> Result<String, Box<dyn std::error::Error>> {
@@ -615,22 +651,7 @@ fn status_line() -> Result<String, Box<dyn std::error::Error>> {
 
     wgapi.create_interface()?;
     let host = wgapi.read_interface_data()?;
-
-    let now = std::time::SystemTime::now();
-    let mut recent_secs: Option<u64> = None;
-    for peer in host.peers.values() {
-        if let Some(t) = peer.last_handshake {
-            if let Ok(d) = now.duration_since(t) {
-                recent_secs = Some(d.as_secs());
-            }
-        }
-    }
-
-    let state = match recent_secs {
-        Some(secs) if secs < 180 => format!("connected {secs}"),
-        _ => "not_connected".to_string(),
-    };
-    Ok(state)
+    Ok(format_handshake_status(&host))
 }
 
 /// Given a target process name (e.g. `GTA5.exe`), listen over the target for
@@ -1230,7 +1251,7 @@ async fn handle_conn(
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
-                            status_line().unwrap_or_else(|e| format!("error {e}"))
+                            daemon.status_line().unwrap_or_else(|e| format!("error {e}"))
                         }
                         other => format!("error unknown command: {other}"),
                     }

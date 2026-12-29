@@ -207,7 +207,7 @@ function openLatestRelease() {
                             type="text"
                             placeholder="game.exe"
                             @keydown.enter.prevent="confirmAdd"
-                            @keydown.esc.prevent="cancelAdd"
+                            @keydown.esc.prevent.stop="cancelAdd"
                         />
                         <button
                             class="game-add-confirm"

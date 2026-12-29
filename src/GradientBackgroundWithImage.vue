@@ -141,9 +141,27 @@ function drawFrame(
 function frame(now: number) {
     const c = ctx;
     if (!c) return;
+    if (document.hidden) {
+        c.raf = 0;
+        return;
+    }
 
     drawFrame(c, now);
     c.raf = requestAnimationFrame(frame);
+}
+
+function onVisibilityChange() {
+    const c = ctx;
+    if (!c) return;
+    if (document.hidden) {
+        if (c.raf !== 0) {
+            cancelAnimationFrame(c.raf);
+            c.raf = 0;
+        }
+    } else if (c.raf === 0) {
+        drawFrame(c, performance.now());
+        c.raf = requestAnimationFrame(frame);
+    }
 }
 
 function init() {
@@ -203,6 +221,7 @@ function init() {
     };
 
     drawFrame(ctx, performance.now(), 1);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     ctx.raf = requestAnimationFrame(frame);
 }
 
@@ -228,6 +247,7 @@ onMounted(init);
 
 onUnmounted(() => {
     info("[GradientBackgroundWithImage] unmounting, releasing WebGL resources");
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     const c = ctx;
     if (!c) return;
     cancelAnimationFrame(c.raf);

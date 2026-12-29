@@ -62,14 +62,27 @@ function onDocumentClick(e: MouseEvent) {
     }
 }
 
+function onDocumentKeydown(e: KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    if (monitorOpen.value) {
+        e.preventDefault();
+        monitorOpen.value = false;
+    } else if (settingsOpen.value) {
+        e.preventDefault();
+        settingsOpen.value = false;
+    }
+}
+
 onMounted(async () => {
     document.addEventListener("click", onDocumentClick);
+    document.addEventListener("keydown", onDocumentKeydown);
     if (!version.value) {
         version.value = (await getVersion()).replace(/\.0$/, "");
     }
 });
 onUnmounted(() => {
     document.removeEventListener("click", onDocumentClick);
+    document.removeEventListener("keydown", onDocumentKeydown);
     dispose();
 });
 </script>
@@ -101,6 +114,7 @@ onUnmounted(() => {
             <div class="flex flex-row gap-5 items-center relative">
                 <button
                     class="text-gray-300 hover:text-white cursor-pointer transition-colors duration-150 settings-btn"
+                    aria-label="Settings"
                     @click.stop="toggleSettings"
                     :class="{ active: settingsOpen }"
                 >
@@ -109,12 +123,14 @@ onUnmounted(() => {
 
                 <button
                     class="text-gray-300 hover:text-white cursor-pointer transition-colors duration-150"
+                    aria-label="Minimize"
                     @click="minimizeWindow"
                 >
                     <Minus class="h-5" />
                 </button>
                 <button
                     class="text-gray-300 hover:text-white cursor-pointer transition-colors duration-150"
+                    aria-label="Minimize to tray"
                     @click="handleClose"
                 >
                     <X class="h-5" />

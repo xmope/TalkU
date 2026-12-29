@@ -52,6 +52,28 @@ impl UiState {
 }
 
 type SharedUiState = std::sync::Arc<std::sync::Mutex<UiState>>;
+type SettingsNotify = std::sync::Arc<tokio::sync::Notify>;
+
+struct TrayToggleItem(MenuItem<tauri::Wry>);
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VpnStatusEvent {
+    status: UiStatus,
+    connected_since_ms: Option<u64>,
+}
+
+static VPN_ACTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("failed to build HTTP client")
+    })
+}
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -497,10 +519,205 @@ fn set_ui_status(
         let mut current = state.lock().map_err(|e| e.to_string())?;
         current.set_status(status, now_epoch_ms());
     }
-    if let Err(e) = sync_tray_icon(&app, status == UiStatus::Connected, state.inner()) {
-        log::warn!("failed to sync tray icon: {e}");
-    }
+    sync_tray_state(&app, status, state.inner());
     Ok(())
+}
+
+fn apply_backend_status(app: &tauri::AppHandle, status: UiStatus) {
+    let state = app.state::<SharedUiState>();
+    let connected_since_ms = {
+        let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        current.set_status(status, now_epoch_ms());
+        current.connected_since_ms
+    };
+    sync_tray_state(app, status, state.inner());
+    let _ = app.emit(
+        "vpn-status-changed",
+        VpnStatusEvent {
+            status,
+            connected_since_ms,
+        },
+    );
+}
+
+fn play_cue_if_enabled(app: &tauri::AppHandle, cue: &str) {
+    let enabled = app
+        .state::<SharedSettings>()
+        .lock()
+        .map(|s| s.audio_cues.unwrap_or(true))
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    if let Err(e) = app.state::<AudioPlayer>().play(cue, app) {
+        log::warn!("failed to play audio cue '{cue}': {e}");
+    }
+}
+
+async fn poll_until_connected(timeout: std::time::Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(line) = read_status_line().await {
+            if line.starts_with("connected") {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err("Failed to connect.".to_string())
+}
+
+async fn connect_vpn_from_backend(app: &tauri::AppHandle, emit_error: bool) -> Result<(), String> {
+    let _guard = VPN_ACTION_LOCK.lock().await;
+    let current = app
+        .state::<SharedUiState>()
+        .lock()
+        .map(|s| s.status)
+        .unwrap_or(UiStatus::Disconnected);
+    if current != UiStatus::Disconnected {
+        return Ok(());
+    }
+
+    apply_backend_status(app, UiStatus::Connecting);
+    let version = &app.package_info().version;
+    let cmd = format!("up {}.{}", version.major, version.minor);
+    let result = async {
+        let response = send_command_timeout(&cmd, 30_000).await?;
+        if let Some(err) = daemon_error(&response) {
+            return Err(err);
+        }
+        poll_until_connected(std::time::Duration::from_secs(5)).await
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            apply_backend_status(app, UiStatus::Connected);
+            play_cue_if_enabled(app, "connected");
+            Ok(())
+        }
+        Err(err) => {
+            if let Ok(line) = read_status_line().await {
+                if line.starts_with("connected") {
+                    apply_backend_status(app, UiStatus::Connected);
+                    play_cue_if_enabled(app, "connected");
+                    return Ok(());
+                }
+            }
+            let _ = disconnect_before_exit().await;
+            apply_backend_status(app, UiStatus::Disconnected);
+            log::warn!("backend connect failed: {err}");
+            if emit_error {
+                let _ = app.emit("vpn-error", err.clone());
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn disconnect_vpn_from_backend(
+    app: &tauri::AppHandle,
+    emit_error: bool,
+) -> Result<(), String> {
+    let _guard = VPN_ACTION_LOCK.lock().await;
+    let current = app
+        .state::<SharedUiState>()
+        .lock()
+        .map(|s| s.status)
+        .unwrap_or(UiStatus::Disconnected);
+    if current == UiStatus::Disconnected {
+        return Ok(());
+    }
+
+    if let Err(err) = disconnect_vpn().await {
+        log::warn!("backend disconnect failed: {err}");
+        if emit_error {
+            let _ = app.emit("vpn-error", err.clone());
+        }
+        return Err(err);
+    }
+
+    apply_backend_status(app, UiStatus::Disconnected);
+    play_cue_if_enabled(app, "disconnected");
+    Ok(())
+}
+
+/// Periodically checks whether an active tunnel is still healthy (e.g. after
+/// laptop sleep/wake or a network switch). After a confirmed failure, attempts
+/// one clean reconnect before transitioning the UI/tray to Disconnected.
+async fn monitor_tunnel_health(app: tauri::AppHandle) {
+    use std::time::Duration;
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+
+        let is_connected = app
+            .state::<SharedUiState>()
+            .lock()
+            .map(|s| s.status == UiStatus::Connected)
+            .unwrap_or(false);
+        if !is_connected {
+            continue;
+        }
+
+        // Skip while a connect/disconnect is already in progress.
+        let Ok(_probe_guard) = VPN_ACTION_LOCK.try_lock() else {
+            continue;
+        };
+        if let Ok(line) = read_status_line().await {
+            if line.starts_with("connected") {
+                continue;
+            }
+        }
+        drop(_probe_guard);
+
+        // Recheck once after 5s to avoid reacting to a brief re-handshake.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let guard = VPN_ACTION_LOCK.lock().await;
+        let still_connected = app
+            .state::<SharedUiState>()
+            .lock()
+            .map(|s| s.status == UiStatus::Connected)
+            .unwrap_or(false);
+        if !still_connected {
+            continue;
+        }
+        if let Ok(line) = read_status_line().await {
+            if line.starts_with("connected") {
+                continue;
+            }
+        }
+
+        log::warn!("tunnel health check detected dropped connection; attempting reconnect");
+        apply_backend_status(&app, UiStatus::Connecting);
+        let _ = disconnect_before_exit().await;
+
+        let version = &app.package_info().version;
+        let cmd = format!("up {}.{}", version.major, version.minor);
+        let recovered = async {
+            let response = send_command_timeout(&cmd, 30_000).await?;
+            if let Some(err) = daemon_error(&response) {
+                return Err(err);
+            }
+            poll_until_connected(Duration::from_secs(5)).await
+        }
+        .await;
+
+        drop(guard);
+        match recovered {
+            Ok(()) => {
+                log::info!("tunnel health check recovered connection");
+                apply_backend_status(&app, UiStatus::Connected);
+            }
+            Err(e) => {
+                log::warn!("tunnel reconnect failed: {e}");
+                let _ = disconnect_before_exit().await;
+                apply_backend_status(&app, UiStatus::Disconnected);
+                play_cue_if_enabled(&app, "disconnected");
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -578,7 +795,12 @@ const SYSTEM_PROCESS_NAMES: &[&str] = &[
 fn list_processes() -> Result<Vec<ProcessInfo>, String> {
     use sysinfo::System;
 
-    let system = System::new_all();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessRefreshKind::new()
+            .with_cpu()
+            .with_memory(),
+    );
 
     let mut list: Vec<ProcessInfo> = system
         .processes()
@@ -700,6 +922,30 @@ fn sync_tray_icon(
     Ok(())
 }
 
+/// Returns `(icon_connected, toggle_label, toggle_enabled, tooltip)` for the
+/// tray icon, menu item, and tooltip corresponding to `status`.
+fn tray_status_ui(status: UiStatus) -> (bool, &'static str, bool, &'static str) {
+    match status {
+        UiStatus::Connected => (true, "Disconnect", true, "TalkU — Connected"),
+        UiStatus::Connecting => (false, "Connecting...", false, "TalkU — Connecting..."),
+        UiStatus::Disconnected => (false, "Connect", true, "TalkU — Disconnected"),
+    }
+}
+
+fn sync_tray_state(app: &tauri::AppHandle, status: UiStatus, state: &SharedUiState) {
+    let (icon_connected, toggle_label, toggle_enabled, tooltip) = tray_status_ui(status);
+    if let Err(e) = sync_tray_icon(app, icon_connected, state) {
+        log::warn!("failed to sync tray icon: {e}");
+    }
+    if let Some(toggle) = app.try_state::<TrayToggleItem>() {
+        let _ = toggle.0.set_text(toggle_label);
+        let _ = toggle.0.set_enabled(toggle_enabled);
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
 /// Swap the tray icon to match the VPN state: `connected=true` shows the
 /// original green logo, `false` shows the red variant.
 #[tauri::command]
@@ -720,7 +966,9 @@ async fn get_connected_users_count(
     state: tauri::State<'_, SharedUiState>,
 ) -> Result<i32, String> {
     let url = format!("{}connected_users/", API_URL);
-    let response = reqwest::get(&url)
+    let response = http_client()
+        .get(&url)
+        .send()
         .await
         .map_err(|e| format!("Failed to reach server: {}", e))?;
 
@@ -848,12 +1096,14 @@ fn set_auto_connect(
     enabled: bool,
     app: tauri::AppHandle,
     settings: tauri::State<'_, SharedSettings>,
+    notify: tauri::State<'_, SettingsNotify>,
 ) -> Result<(), String> {
     if let Ok(mut s) = settings.lock() {
         s.auto_connect_on_game = enabled;
         let path = settings_path(&app)?;
         s.save(&path);
     }
+    notify.notify_one();
     Ok(())
 }
 
@@ -893,6 +1143,7 @@ fn add_monitored_game(
     name: String,
     app: tauri::AppHandle,
     settings: tauri::State<'_, SharedSettings>,
+    notify: tauri::State<'_, SettingsNotify>,
 ) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
@@ -910,6 +1161,7 @@ fn add_monitored_game(
         let path = settings_path(&app)?;
         s.save(&path);
     }
+    notify.notify_one();
     Ok(())
 }
 
@@ -918,6 +1170,7 @@ fn remove_monitored_game(
     name: String,
     app: tauri::AppHandle,
     settings: tauri::State<'_, SharedSettings>,
+    notify: tauri::State<'_, SettingsNotify>,
 ) -> Result<(), String> {
     let normalized = settings::normalize_game(&name);
     if let Ok(mut s) = settings.lock() {
@@ -926,25 +1179,19 @@ fn remove_monitored_game(
         let path = settings_path(&app)?;
         s.save(&path);
     }
+    notify.notify_one();
     Ok(())
 }
 
 /// Long-running background task that watches for monitored game processes and
-/// notifies the UI when it should auto-connect (or disconnect) the VPN.
+/// connects or disconnects the VPN directly in Rust so auto-connect works even
+/// when the window is closed to the tray (or launched with `--autostart`).
 ///
-/// Polls every 2s. On the rising edge of "a monitored game is now running" it
-/// emits a `game-connect` event; on the falling edge ("no monitored game running
-/// anymore") it emits `game-disconnect`. The UI listens for these events and runs
-/// the same connect/disconnect flow as a button click, so the app state, sounds,
-/// and visual feedback all update as if the user had clicked.
-///
-/// Because events are only emitted on these edges:
-/// - a manually-disconnected VPN is not force-reconnected while a game keeps
-///   running (the user's manual action wins until the game is fully relaunched)
-/// - the UI isn't spammed with redundant connect/disconnect every tick.
-async fn watch_games(app: tauri::AppHandle, settings: SharedSettings) {
+/// Sleeps on `notify` with zero CPU usage when auto-connect is disabled or no
+/// games are configured. When active, refreshes only process names every 2s.
+async fn watch_games(app: tauri::AppHandle, settings: SharedSettings, notify: SettingsNotify) {
     use std::time::Duration;
-    use sysinfo::System;
+    use sysinfo::{ProcessRefreshKind, System};
 
     let mut system = System::new();
     let mut game_was_running = false;
@@ -956,35 +1203,32 @@ async fn watch_games(app: tauri::AppHandle, settings: SharedSettings) {
             (s.auto_connect_on_game, s.monitored_games.clone())
         };
 
-        let any_running = if enabled && !games.is_empty() {
-            system.refresh_processes();
-            let game_names: Vec<String> =
-                games.iter().map(|g| settings::normalize_game(g)).collect();
-            system.processes().values().any(|p| {
-                let name = settings::normalize_game(&p.name().to_string());
-                game_names.contains(&name)
-            })
-        } else {
-            false
-        };
-
-        if any_running && !game_was_running {
-            // Rising edge: a monitored game just launched. Ask the UI to run its
-            // normal connect flow. The window stays hidden in the tray if it was
-            // already hidden (e.g. launched with --autostart).
-            game_was_running = true;
-            let _ = app.emit("game-connect", ());
-        } else if !any_running && game_was_running {
-            // Falling edge: last monitored game closed -> ask the UI to run its
-            // normal disconnect flow.
+        if !enabled || games.is_empty() {
             game_was_running = false;
-            let _ = app.emit("game-disconnect", ());
-        } else {
-            // No edge; keep tracking current state (e.g. if settings changed).
-            game_was_running = any_running;
+            notify.notified().await;
+            continue;
         }
 
-        tokio::time::sleep(poll_interval).await;
+        system.refresh_processes_specifics(ProcessRefreshKind::new());
+        let game_names: Vec<String> =
+            games.iter().map(|g| settings::normalize_game(g)).collect();
+        let any_running = system.processes().values().any(|p| {
+            let name = settings::normalize_game(&p.name().to_string());
+            game_names.contains(&name)
+        });
+
+        if any_running && !game_was_running {
+            game_was_running = true;
+            let _ = connect_vpn_from_backend(&app, false).await;
+        } else if !any_running && game_was_running {
+            game_was_running = false;
+            let _ = disconnect_vpn_from_backend(&app, false).await;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(poll_interval) => {}
+            _ = notify.notified() => {}
+        }
     }
 }
 
@@ -1166,11 +1410,12 @@ pub fn run() {
     // Fixes graphical errors
     std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
 
-    let audio_player = AudioPlayer::init().expect("Failed to initialize audio system");
+    let audio_player = AudioPlayer::new();
 
     tauri::Builder::default()
         .manage(audio_player)
         .manage(std::sync::Arc::new(std::sync::Mutex::new(UiState::default())) as SharedUiState)
+        .manage(std::sync::Arc::new(tokio::sync::Notify::new()) as SettingsNotify)
         .manage(
             std::sync::Arc::new(std::sync::Mutex::new(update::UpdateState::default()))
                 as update::SharedUpdateState,
@@ -1239,19 +1484,29 @@ pub fn run() {
                 }
                 let watcher_settings = shared.clone();
                 let watcher_app = app.handle().clone();
+                let watcher_notify = app.state::<SettingsNotify>().inner().clone();
+                watcher_notify.notify_one();
                 tauri::async_runtime::spawn(async move {
-                    watch_games(watcher_app, watcher_settings).await;
+                    watch_games(watcher_app, watcher_settings, watcher_notify).await;
+                });
+
+                let health_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    monitor_tunnel_health(health_app).await;
                 });
             }
 
+            let toggle_i = MenuItem::with_id(app, "toggle_vpn", "Connect", true, None::<&str>)?;
             let show_i = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
             let exit_i = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &exit_i])?;
+            let menu = Menu::with_items(app, &[&toggle_i, &show_i, &exit_i])?;
+            app.manage(TrayToggleItem(toggle_i));
 
             let initial_icon = tauri::image::Image::from_bytes(TRAY_ICON_RED)
                 .expect("failed to load initial red tray icon");
             let mut tray_builder = TrayIconBuilder::with_id("main")
                 .icon(initial_icon)
+                .tooltip("TalkU — Disconnected")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -1265,6 +1520,25 @@ pub fn run() {
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle_vpn" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let status = app_handle
+                                .state::<SharedUiState>()
+                                .lock()
+                                .map(|s| s.status)
+                                .unwrap_or(UiStatus::Disconnected);
+                            match status {
+                                UiStatus::Disconnected => {
+                                    let _ = connect_vpn_from_backend(&app_handle, true).await;
+                                }
+                                UiStatus::Connected => {
+                                    let _ = disconnect_vpn_from_backend(&app_handle, true).await;
+                                }
+                                UiStatus::Connecting => {}
+                            }
+                        });
+                    }
                     "show" => open_main_window(app),
                     "exit" => {
                         // Disconnect cleanly (if connected) before exiting so the
@@ -1415,6 +1689,22 @@ mod tests {
         state.tray_icon_connected = Some(true);
         state.set_status(UiStatus::Disconnected, 2_000);
         assert_eq!(state.tray_icon_connected, Some(true));
+    }
+
+    #[test]
+    fn tray_status_ui_maps_all_states() {
+        assert_eq!(
+            tray_status_ui(UiStatus::Disconnected),
+            (false, "Connect", true, "TalkU — Disconnected")
+        );
+        assert_eq!(
+            tray_status_ui(UiStatus::Connecting),
+            (false, "Connecting...", false, "TalkU — Connecting...")
+        );
+        assert_eq!(
+            tray_status_ui(UiStatus::Connected),
+            (true, "Disconnect", true, "TalkU — Connected")
+        );
     }
 
     #[test]

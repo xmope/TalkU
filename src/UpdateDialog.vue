@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch, onUnmounted } from "vue";
 import { ArrowDown } from "lucide-vue-next";
 import type { DownloadProgress, UpdateStep } from "./composables/useUpdateCheck";
 
@@ -32,6 +32,32 @@ function megabytes(bytes: number): string {
 function onOverlayClick() {
     if (props.step !== "downloading") emit("close");
 }
+
+function onKeydown(e: KeyboardEvent) {
+    if (
+        e.key === "Escape" &&
+        (props.step === "prompt" || props.step === "failed")
+    ) {
+        e.preventDefault();
+        emit("close");
+    }
+}
+
+watch(
+    () => props.step,
+    (step) => {
+        if (step === "prompt" || step === "failed") {
+            window.addEventListener("keydown", onKeydown);
+        } else {
+            window.removeEventListener("keydown", onKeydown);
+        }
+    },
+    { immediate: true },
+);
+
+onUnmounted(() => {
+    window.removeEventListener("keydown", onKeydown);
+});
 </script>
 
 <template>

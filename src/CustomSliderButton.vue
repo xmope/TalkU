@@ -47,9 +47,9 @@ let lastAction: Action = null;
 
 let busy = false;
 
-// Successive failed connection attempts. Three in a row most likely means a
-// stale talkuwg.conf, so on the third failure we force a fresh config from the
-// server instead of just retrying the same one. Reset on any success.
+// Successive failed connection attempts. On the second failure we assume a
+// stale talkuwg.conf, delete it, and immediately auto-retry once with a fresh
+// config before surfacing an error. Reset on any success.
 let consecutiveFailures = 0;
 
 async function reconcileStatus(): Promise<Status> {
@@ -82,6 +82,14 @@ async function disconnect() {
     }
 }
 
+async function cleanupFailedConnect() {
+    try {
+        await invoke("disconnect_vpn");
+    } catch {
+        // Ignore teardown errors so the real connect error stays visible.
+    }
+}
+
 async function connect() {
     if (busy) return;
     busy = true;
@@ -98,25 +106,33 @@ async function connect() {
             consecutiveFailures += 1;
             info(`consecutiveFailures=${consecutiveFailures}`);
 
-            // Two strikes: likely a stale cached config. Delete it so the
-            // next connect fetches a fresh one from the server.
+            // Remove the adapter + wstunnel left over from the failed attempt.
+            await cleanupFailedConnect();
+
+            // Two strikes: likely a stale cached config. Delete it and
+            // immediately retry once so the user never sees a silent snap-back.
             if (consecutiveFailures >= 2) {
                 consecutiveFailures = 0;
                 try {
                     await invoke("delete_config");
+                    await invoke("check_config_and_connect");
+                    const result = await pollUntilConnected();
+                    emit("update:status", result);
+                    return;
                 } catch (retryErr) {
+                    if ((await reconcileStatus()) === "connected") {
+                        emit("update:status", "connected");
+                        return;
+                    }
+                    await cleanupFailedConnect();
                     emit("error", String(retryErr));
+                    emit("update:status", "disconnected");
+                    return;
                 }
-            } else {
-                emit("error", String(err));
             }
 
+            emit("error", String(err));
             emit("update:status", "disconnected");
-            // Remove the adapter + wstunnel left over from the failed attempt
-            // (a stale config can leave the tunnel half-open). This calls the
-            // unguarded core: `disconnect()` would be a no-op here because
-            // we're still inside `connect()` and the `busy` guard is set.
-            await disconnectCore();
         }
     } finally {
         busy = false;
@@ -177,7 +193,7 @@ async function reconcileConnecting() {
     }
 }
 
-defineExpose({ retryLastAction, autoAction, reconcileConnecting });
+defineExpose({ retryLastAction, autoAction, reconcileConnecting, toggle: nextState });
 
 async function pollUntilConnected(): Promise<Status> {
     const deadline = Date.now() + 5000;
@@ -191,7 +207,7 @@ async function pollUntilConnected(): Promise<Status> {
         } catch {
             // Status server not reachable yet; keep polling.
         }
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 50));
     }
     throw new Error("Failed to connect.");
 }
@@ -219,6 +235,13 @@ async function pollUntilConnected(): Promise<Status> {
         <button
             ref="buttonRef"
             type="button"
+            :aria-label="
+                status === 'connected'
+                    ? 'Disconnect VPN'
+                    : status === 'connecting'
+                      ? 'Connecting'
+                      : 'Connect VPN'
+            "
             :class="[
                 'toggle',
                 'toggle--' + status,

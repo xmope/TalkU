@@ -63,50 +63,84 @@ async function playSound(soundType: "connected" | "disconnected") {
     }
 }
 
-watch(status, (next, prev) => {
-    if (prev === next) return;
-    if (!audioCues.value) return;
-    if (next === "connected") playSound("connected");
-    else if (next === "disconnected") playSound("disconnected");
-});
-
 // Serialize status updates so rapid transitions (e.g. disconnected ->
 // connecting -> connected) always reach Rust in order. Rust updates the tray
-// icon as part of `set_ui_status`, deduplicating redundant swaps.
+// icon, menu item, and tooltip as part of `set_ui_status`.
 let statusSyncChain: Promise<void> = Promise.resolve();
+let applyingBackendStatus = false;
+
 function syncStatusToBackend(next: Status) {
     statusSyncChain = statusSyncChain
         .then(() => invoke<void>("set_ui_status", { status: next }))
         .catch((e) => console.error("failed to store UI status", e));
 }
 
-watch(status, (next) => {
+watch(status, (next, prev) => {
+    if (prev === next) return;
+    if (applyingBackendStatus) return;
+    if (audioCues.value) {
+        if (next === "connected") playSound("connected");
+        else if (next === "disconnected") playSound("disconnected");
+    }
     syncStatusToBackend(next);
 });
 
-let unlistenConnect: (() => void) | null = null;
-let unlistenDisconnect: (() => void) | null = null;
+let unlistenStatus: (() => void) | null = null;
+let unlistenError: (() => void) | null = null;
 
 const suppressContextMenu = (e: MouseEvent) => e.preventDefault();
 
+function onGlobalKeydown(e: KeyboardEvent) {
+    if (e.code !== "Space" || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
+        return;
+    }
+    if (boxMessage.value !== null) return;
+    const active = document.activeElement;
+    if (
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement ||
+        active instanceof HTMLButtonElement ||
+        (active instanceof HTMLElement && active.isContentEditable)
+    ) {
+        return;
+    }
+    if (document.querySelector(".popup-overlay, .settings-menu, .monitor-menu")) {
+        return;
+    }
+    e.preventDefault();
+    sliderRef.value?.toggle();
+}
+
 onMounted(async () => {
     window.addEventListener("contextmenu", suppressContextMenu);
+    window.addEventListener("keydown", onGlobalKeydown);
     loadAudioCues();
     if (isRestored && status.value === "connecting") {
         sliderRef.value?.reconcileConnecting();
     }
-    unlistenConnect = await listen("game-connect", () => {
-        sliderRef.value?.autoAction("connect");
-    });
-    unlistenDisconnect = await listen("game-disconnect", () => {
-        sliderRef.value?.autoAction("disconnect");
+    unlistenStatus = await listen<{ status: Status }>(
+        "vpn-status-changed",
+        (event) => {
+            const next = event.payload.status;
+            if (status.value === next) return;
+            applyingBackendStatus = true;
+            status.value = next;
+            queueMicrotask(() => {
+                applyingBackendStatus = false;
+            });
+        },
+    );
+    unlistenError = await listen<string>("vpn-error", (event) => {
+        onSliderError(event.payload);
     });
 });
 
 onUnmounted(() => {
     window.removeEventListener("contextmenu", suppressContextMenu);
-    unlistenConnect?.();
-    unlistenDisconnect?.();
+    window.removeEventListener("keydown", onGlobalKeydown);
+    unlistenStatus?.();
+    unlistenError?.();
 });
 </script>
 
@@ -145,7 +179,7 @@ onUnmounted(() => {
                 <SocialLink
                     image="/github.png"
                     alt="GitHub"
-                    link="https://github.com/JustYousefSameh/TalkU"
+                    link="https://github.com/xmope/TalkU"
                 />
             </div>
         </div>
