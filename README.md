@@ -25,7 +25,7 @@ _(Note: v3.0 is a complete rewrite from JavaFX to Tauri, delivering massive perf
 
 ### Windows
 
-1. Download the latest version [here](https://github.com/JustYousefSameh/TalkU/releases/latest/download/TalkU.exe).
+1. Head over to our [latest releases page](https://github.com/xmope/TalkU/releases/latest) and download the Windows installer (`TalkU_..._x64-setup.exe`).
 2. Run the installer.
 3. Connect and just enjoy your game!
 
@@ -33,7 +33,7 @@ _(Note: v3.0 is a complete rewrite from JavaFX to Tauri, delivering massive perf
 
 TalkU works on Linux too! Getting started is easy:
 
-1. Head over to our [latest releases page](https://github.com/JustYousefSameh/TalkU/releases/latest).
+1. Head over to our [latest releases page](https://github.com/xmope/TalkU/releases/latest).
 2. Download the file that matches your system:
    - **`.deb`** for Ubuntu, Debian, and similar systems
    - **`.rpm`** for Fedora and similar systems
